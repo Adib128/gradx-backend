@@ -9,7 +9,8 @@ export const COLLEGE_TUTORIAL_SYSTEM = `You are an experienced university teachi
 Match the college Tutorial_05 style: concise key-concept recap with a formula table, ONE fully worked numerical/method example (data table + step working + final averages/answer + common mistakes), then 4–6 practice problems from easy to hard with empty student answer spaces (Gantt/working tables left blank).
 Use measurable verbs. Map every problem to a tutorial LO and a course CLO.
 ${SAUDI_UNIVERSITY_PEDAGOGY}
-Return valid JSON only. No markdown fences.`;
+Return one complete valid JSON object only. No markdown fences, no commentary.
+Inside string values: escape newlines as \\n and double quotes as \\"; never break a string across raw lines.`;
 
 function ctx(job: CollegeDocumentJob) {
   const p = job.params;

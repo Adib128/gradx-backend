@@ -6,6 +6,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
 import { OPENROUTER_MAX_OUTPUT_TOKENS } from 'src/common/constants/openrouter';
 import { createChatCompletion } from 'src/common/helpers/openrouter-chat.helper';
+import { parseJsonObject } from 'src/slide-studio/utils/ndjson-stream.util';
 import { LECTURE_PROMPT, QUIZ_PROMPT, LAB_PROMPT } from './prompts';
 import { LECTURE_SYSTEM_PROMPT } from './prompts/lecture.prompt';
 import {
@@ -1133,6 +1134,7 @@ export class TopicContentAiService {
     images: ReferenceVisionImage[] = [],
     options: {
       model?: string | null;
+      fallbackModels?: string[];
       maxTokens?: number | null;
       purpose?: string;
     } = {},
@@ -1157,31 +1159,66 @@ export class TopicContentAiService {
           ] as OpenAI.Chat.Completions.ChatCompletionContentPart[])
         : `${prompt}${figureNotes}`;
 
-    const response = await createChatCompletion(
-      this.client,
-      {
-        model: options.model || this.model,
-        temperature: 0.35,
-        max_tokens:
-          options.maxTokens && Number.isFinite(options.maxTokens)
-            ? Math.max(512, Math.round(options.maxTokens))
-            : OPENROUTER_MAX_OUTPUT_TOKENS,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: userContent },
-        ],
-      },
-      { purpose: options.purpose || 'topic_content' },
+    const primary = options.model || this.model;
+    const fallbacks = (options.fallbackModels ?? []).filter(
+      (candidate) => candidate && candidate !== primary,
     );
+    const maxTokens =
+      options.maxTokens && Number.isFinite(options.maxTokens)
+        ? Math.max(2048, Math.round(options.maxTokens))
+        : OPENROUTER_MAX_OUTPUT_TOKENS;
 
-    const text = response.choices[0]?.message?.content ?? '';
-    return this.parseResponse(text);
+    const runOnce = async (messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[]) => {
+      const response = await createChatCompletion(
+        this.client,
+        {
+          model: primary,
+          // OpenRouter routes through this list when the primary model is retired/unavailable.
+          ...(fallbacks.length ? { models: [primary, ...fallbacks] } : {}),
+          temperature: 0.2,
+          max_tokens: maxTokens,
+          response_format: { type: 'json_object' },
+          messages,
+        },
+        { purpose: options.purpose || 'topic_content' },
+      );
+      return response.choices[0]?.message?.content ?? '';
+    };
+
+    const first = await runOnce([
+      { role: 'system', content: system },
+      { role: 'user', content: userContent },
+    ]);
+    try {
+      return this.parseResponse(first);
+    } catch {
+      // One repair pass: models sometimes truncate or break escapes mid-string.
+      const repaired = await runOnce([
+        { role: 'system', content: system },
+        { role: 'user', content: userContent },
+        { role: 'assistant', content: first },
+        {
+          role: 'user',
+          content:
+            'Your previous reply was not valid JSON (truncated or broken escapes). Return the SAME content as one complete, valid JSON object only. No markdown fences, no commentary.',
+        },
+      ]);
+      return this.parseResponse(repaired);
+    }
   }
 
   private llmOpts(job: CollegeDocumentJob) {
+    // Lab/tutorial stages embed long markdown in JSON strings; under-token
+    // ceilings are the usual cause of GENERATION_AI_INVALID_JSON truncation.
+    const requested = job.maxTokens;
+    const maxTokens =
+      requested && Number.isFinite(requested)
+        ? Math.max(8192, Math.round(requested))
+        : 8192;
     return {
       model: job.model,
-      maxTokens: job.maxTokens,
+      fallbackModels: job.fallbackModels ?? [],
+      maxTokens,
       purpose: job.kind === 'TUTORIAL' ? 'topic_tutorial' : 'topic_lab',
     };
   }
@@ -1441,20 +1478,34 @@ ${JSON.stringify(current).slice(0, 50000)}
   }
 
   private parseResponse(text: string): any {
-    const clean = this.repairJsonEscapes(
-      text
-        .replace(/```json\n?/g, '')
-        .replace(/```\n?/g, '')
+    const raw = String(text || '').trim();
+    if (!raw) {
+      throw new BadRequestException(ErrorMessageKey.GENERATION_AI_INVALID_JSON);
+    }
+
+    // Prefer the shared lenient parser (fences, truncation close, trailing commas).
+    const lenient = parseJsonObject(raw);
+    if (lenient) return lenient;
+
+    const cleaned = this.repairJsonEscapes(
+      raw
+        .replace(/```json\s*/gi, '')
+        .replace(/```\s*/g, '')
         .trim(),
     );
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    const slice =
+      start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned;
 
     try {
-      return JSON.parse(clean);
-    } catch (e) {
-      const pos = parseInt(e.message.match(/position (\d+)/)?.[1] ?? '0');
+      return JSON.parse(slice);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const pos = Number(/position (\d+)/i.exec(message)?.[1] ?? 0);
       console.log(
         'CONTEXT:',
-        JSON.stringify(clean.substring(pos - 50, pos + 50)),
+        JSON.stringify(slice.substring(Math.max(0, pos - 50), pos + 50)),
       );
       throw new BadRequestException(ErrorMessageKey.GENERATION_AI_INVALID_JSON);
     }

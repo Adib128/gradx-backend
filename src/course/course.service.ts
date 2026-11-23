@@ -1216,6 +1216,16 @@ export class CourseService {
       include.assessments = {
         where: { tenantId: tid },
         orderBy: { createdAt: 'desc' },
+        // Lightweight signals for course coverage without loading full question trees.
+        include: {
+          _count: {
+            select: {
+              questions: true,
+              assessmentTopics: true,
+              assessmentVersions: true,
+            },
+          },
+        },
       };
     }
 

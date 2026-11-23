@@ -48,6 +48,8 @@ export type CollegeDocumentJob = {
   generationPlanId?: number | null;
   generationPlanCode?: string | null;
   model?: string | null;
+  /** OpenRouter fallback chain when the primary model is unavailable. */
+  fallbackModels?: string[];
   maxTokens?: number | null;
 };
 

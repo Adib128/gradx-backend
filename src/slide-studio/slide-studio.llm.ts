@@ -17,19 +17,19 @@ import type { StudioAgent } from './slide-studio.types';
 type ModelRole = Exclude<StudioAgent, 'researcher' | 'publisher'>;
 
 /**
- * Defaults match the Medium generation plan (Claude 3.5 Haiku / GPT-4o) when
+ * Defaults match the Medium generation plan (Claude Haiku 4.5 / GPT-4o) when
  * no plan is selected. Each role is overridable with SLIDES_<ROLE>_MODEL.
  */
 const DEFAULT_MODELS: Record<ModelRole, string> = {
-  analyst: 'anthropic/claude-3.5-haiku',
-  planner: 'anthropic/claude-3.5-haiku',
-  designer: 'anthropic/claude-3.5-haiku',
-  outliner: 'anthropic/claude-3.5-haiku',
-  writer: 'anthropic/claude-3.5-haiku',
-  illustrator: 'anthropic/claude-3.5-haiku',
-  inspector: 'anthropic/claude-3.5-haiku',
-  optimizer: 'anthropic/claude-3.5-haiku',
-  reviewer: 'anthropic/claude-3.5-haiku',
+  analyst: 'anthropic/claude-haiku-4.5',
+  planner: 'anthropic/claude-haiku-4.5',
+  designer: 'anthropic/claude-haiku-4.5',
+  outliner: 'anthropic/claude-haiku-4.5',
+  writer: 'anthropic/claude-haiku-4.5',
+  illustrator: 'anthropic/claude-haiku-4.5',
+  inspector: 'anthropic/claude-haiku-4.5',
+  optimizer: 'anthropic/claude-haiku-4.5',
+  reviewer: 'anthropic/claude-haiku-4.5',
 };
 
 /**

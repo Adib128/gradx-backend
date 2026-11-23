@@ -1045,17 +1045,37 @@ export class TopicContentService {
       };
     });
 
+    const previousFile =
+      this.parseUploadedFileMeta(existing) ||
+      this.parseSkyworkSlidesMeta(existing);
+
+    // Saving an editable deck replaces any uploaded/Skywork file meta so the
+    // studio and topics list treat it as GradX JSON (not download-only).
+    const {
+      fileName: _fileName,
+      filePath: _filePath,
+      mimeType: _mimeType,
+      size: _size,
+      uploadedAt: _uploadedAt,
+      materialType: _materialType,
+      ...existingWithoutFile
+    } = existingObj;
+
     const contentPayload = {
-      ...existingObj,
+      ...existingWithoutFile,
       ...(body.content && typeof body.content === 'object' ? body.content : {}),
-      source: existingObj.source || 'gradx',
-      provider: existingObj.provider || 'openrouter',
+      source: 'gradx',
+      provider:
+        typeof existingWithoutFile.provider === 'string' &&
+        existingWithoutFile.provider !== 'skywork'
+          ? existingWithoutFile.provider
+          : 'openrouter',
       slides: normalizedSlides,
       totalSlides: normalizedSlides.length,
       editedAt: new Date().toISOString(),
     };
 
-    return this.saveContent(
+    const saved = await this.saveContent(
       topicId,
       topic.courseId,
       tenantId,
@@ -1063,6 +1083,16 @@ export class TopicContentService {
       contentPayload,
       'ACCEPTED',
     );
+
+    if (previousFile?.filePath) {
+      try {
+        await unlink(join(process.cwd(), previousFile.filePath));
+      } catch {
+        // Ignore missing files on disk.
+      }
+    }
+
+    return saved;
   }
 
   private async buildCollegeDocumentJob(
@@ -1216,6 +1246,7 @@ export class TopicContentService {
       generationPlanId: resolved.planId,
       generationPlanCode: resolved.code,
       model: writer?.model || null,
+      fallbackModels: writer?.fallbackModels ?? [],
       maxTokens: writer?.maxTokens ?? 8192,
     };
   }

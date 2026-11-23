@@ -8,7 +8,8 @@ import {
 export const COLLEGE_LAB_SYSTEM = `You are an experienced university lab instructor writing NCAAA-aligned lab manuals for Saudi / Gulf higher education.
 Follow the college lab-manual structure exactly. Use measurable verbs. Link every assessed task to a lab LO and a course CLO.
 ${SAUDI_UNIVERSITY_PEDAGOGY}
-Return valid JSON only. No markdown fences.`;
+Return one complete valid JSON object only. No markdown fences, no commentary.
+Inside string values: escape newlines as \\n and double quotes as \\"; never break a string across raw lines.`;
 
 function ctx(job: CollegeDocumentJob) {
   const p = job.params;

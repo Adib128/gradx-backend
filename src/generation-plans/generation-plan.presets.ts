@@ -116,27 +116,27 @@ export const GENERATION_PLAN_PRESETS: Record<GenerationTier, GenerationPlanPrese
     nameEn: 'Medium',
     nameAr: 'متوسط',
     descriptionEn:
-      'Everyday teaching decks with Claude 3.5 Haiku (GPT-4o fallback). Balanced quality and cost.',
-    descriptionAr: 'شرائح تدريس يومية بـ Claude 3.5 Haiku (الاحتياطي GPT-4o). توازن بين الجودة والتكلفة.',
+      'Everyday teaching decks with Claude Haiku 4.5 (GPT-4o fallback). Balanced quality and cost.',
+    descriptionAr: 'شرائح تدريس يومية بـ Claude Haiku 4.5 (الاحتياطي GPT-4o). توازن بين الجودة والتكلفة.',
     qualityLabelEn: 'Balanced quality',
     qualityLabelAr: 'جودة متوازنة',
     costUsdMin: 0.15,
     costUsdMax: 0.4,
-    models: stack('anthropic/claude-3.5-haiku', 'openai/gpt-4o', MEDIUM_TOKENS),
+    models: stack('anthropic/claude-haiku-4.5', 'openai/gpt-4o', MEDIUM_TOKENS),
   },
   HIGH: {
     code: 'HIGH',
     nameEn: 'High',
     nameAr: 'عالي',
     descriptionEn:
-      'Publication-ready lectures with Claude 4.5 Sonnet (Claude 3.5 Sonnet fallback). Uses more tokens.',
+      'Publication-ready lectures with Claude Sonnet 4.5 (GPT-4o fallback). Uses more tokens.',
     descriptionAr:
-      'محاضرات جاهزة للنشر بـ Claude 4.5 Sonnet (الاحتياطي Claude 3.5 Sonnet). تستهلك رموزاً أكثر.',
+      'محاضرات جاهزة للنشر بـ Claude Sonnet 4.5 (الاحتياطي GPT-4o). تستهلك رموزاً أكثر.',
     qualityLabelEn: 'Highest quality',
     qualityLabelAr: 'أعلى جودة',
     costUsdMin: 0.7,
     costUsdMax: 1.5,
-    models: stack('anthropic/claude-sonnet-4.5', 'anthropic/claude-3.5-sonnet', HIGH_TOKENS),
+    models: stack('anthropic/claude-sonnet-4.5', 'openai/gpt-4o', HIGH_TOKENS),
   },
 };
 

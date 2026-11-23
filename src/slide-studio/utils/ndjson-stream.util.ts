@@ -102,6 +102,11 @@ function closeTruncatedJson(text: string) {
     else if (ch === '[') depthArr += 1;
     else if (ch === ']') depthArr -= 1;
   }
+  // Truncation often ends mid-escape (`...\n\`). A dangling `\` would turn
+  // the closing quote into `\"` and leave the string open — drop it first.
+  if (escape) {
+    repaired = repaired.slice(0, -1);
+  }
   if (inString) repaired += '"';
   while (depthArr > 0) {
     repaired += ']';
