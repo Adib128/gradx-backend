@@ -729,10 +729,14 @@ export class CourseReportsService implements OnModuleInit {
       section?: string;
       departement?: string;
       department?: string;
+      refresh?: boolean;
     } = {},
   ) {
     const language = options.language ?? 'en';
     const filter = normalizeReportStudentFilter(options);
+    if (options.refresh) {
+      await this.reportsCache.invalidateCourse(tenantId, courseId);
+    }
     return this.reportsCache.getOrSet(
       tenantId,
       courseId,
@@ -805,6 +809,9 @@ export class CourseReportsService implements OnModuleInit {
       }));
 
     const totals = computeStudentTotals(scans, weights);
+    const passedCompletedKeys = completedKeys.filter((key) =>
+      isPassingTotal(totals.get(key) ?? 0, passRatePercent),
+    );
     const percentOf = (count: number, whole: number) =>
       whole > 0 ? round1((count / whole) * 100) : null;
 
@@ -918,7 +925,10 @@ export class CourseReportsService implements OnModuleInit {
       sections,
       students: {
         starting: { total: startingKeys.length, bySection: countBySection(startingKeys) },
-        completed: { total: completedKeys.length, bySection: countBySection(completedKeys) },
+        completed: {
+          total: passedCompletedKeys.length,
+          bySection: countBySection(passedCompletedKeys),
+        },
       },
       gradeBands: gradeBands.map((band) => ({ grade: band.grade, markRange: band.markRange })),
       gradeDistribution,

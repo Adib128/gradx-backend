@@ -15,6 +15,7 @@ export type CourseWarmupHandler = (
 
 const DEFAULT_REPORT_TTL_SECONDS = 1800; // 30 minutes safety net (event-driven invalidation handles freshness)
 const WARMUP_DEBOUNCE_MS = 1500;
+const REPORT_CACHE_SCHEMA_VERSION = 's2';
 
 @Injectable()
 export class ReportsCacheService implements OnModuleDestroy {
@@ -121,7 +122,7 @@ export class ReportsCacheService implements OnModuleDestroy {
     const redis = this.getRedis();
     const version = await this.resolveVersion(tenantId, courseId);
     const cacheKey = version
-      ? `reports:${tenantId}:${courseId}:${version}:${scopeKey}`
+      ? `reports:${REPORT_CACHE_SCHEMA_VERSION}:${tenantId}:${courseId}:${version}:${scopeKey}`
       : null;
 
     if (redis && cacheKey) {

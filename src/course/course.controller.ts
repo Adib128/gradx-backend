@@ -258,6 +258,7 @@ export class CourseController {
     @Query('section') section?: string,
     @Query('departement') departement?: string,
     @Query('department') department?: string,
+    @Query('refresh') refresh?: string,
   ) {
     return this.courseReportsService.getCourseReportData(tenantId, id, {
       assessmentId: this.parseOptionalAssessmentId(assessmentId),
@@ -265,6 +266,7 @@ export class CourseController {
       section,
       departement,
       department,
+      refresh: refresh === 'true' || refresh === '1',
     });
   }
 
