@@ -369,19 +369,33 @@ export function resolveScopedWeights(
   return resolveAssessmentWeights(assessments, assessmentPlan);
 }
 
-/** Course total out of 100: Σ (scan score / scan max × 100) × assessment weight / 100. */
+/**
+ * Student weighted average out of 100 across graded assessments:
+ *   Σ (scan score / scan max × 100 × weight) / Σ weight
+ * When all 100% of assessments are graded this equals the full course total;
+ * when only a subset is graded (e.g. a 20% mid-term), a 20/20 student scores
+ * 100 instead of 20.
+ */
 export function computeStudentTotals(
   scans: SelectedScan[],
   weights: Map<number, number>,
 ) {
-  const totals = new Map<string, number>();
+  const acc = new Map<string, { weightedSum: number; weightSum: number }>();
   for (const scan of scans) {
     const weight = weights.get(scan.assessmentId) ?? 0;
     if (weight <= 0) continue;
-    const contribution = (scan.score / scan.maxScore) * 100 * (weight / 100);
-    totals.set(scan.studentKey, (totals.get(scan.studentKey) ?? 0) + contribution);
+    const percent = (scan.score / scan.maxScore) * 100;
+    const entry = acc.get(scan.studentKey) ?? { weightedSum: 0, weightSum: 0 };
+    entry.weightedSum += percent * weight;
+    entry.weightSum += weight;
+    acc.set(scan.studentKey, entry);
   }
-  return new Map(Array.from(totals.entries()).map(([key, value]) => [key, round1(value)]));
+  return new Map(
+    Array.from(acc.entries()).map(([key, { weightedSum, weightSum }]) => [
+      key,
+      weightSum > 0 ? round1(weightedSum / weightSum) : 0,
+    ]),
+  );
 }
 
 type QuestionRow = {
@@ -435,11 +449,42 @@ export function assessmentMatchesMethod(assessmentTitle: string, method: string)
 }
 
 /**
+ * Marks earned on one question, in that question's own points.
+ *
+ * Stored earnedPoints are used as-is when they are already on the question's
+ * scale. Otherwise a fully correct answer is worth the question's exact
+ * points and a wrong answer is 0. Partial credit keeps the same fraction of
+ * those points. No assessment weight and no rescaling to the exam total.
+ */
+export function earnedQuestionMark(
+  detail: { earnedPoints?: unknown; maxPoints?: unknown; isCorrect?: unknown },
+  questionPoints: number,
+) {
+  const points = questionPoints > 0 ? questionPoints : 0;
+  if (points <= 0) return 0;
+
+  const earnedPts = Number(detail.earnedPoints);
+  const maxPts = Number(detail.maxPoints);
+  const hasEarned = Number.isFinite(earnedPts);
+  const hasMax = Number.isFinite(maxPts) && maxPts > 0;
+
+  if (hasEarned && (!hasMax || Math.abs(maxPts - points) <= 1e-6)) {
+    return Math.max(0, Math.min(points, earnedPts));
+  }
+  if (hasEarned && hasMax) {
+    if (earnedPts <= 0) return 0;
+    if (earnedPts + 1e-9 >= maxPts) return points;
+    return (earnedPts / maxPts) * points;
+  }
+  return detail.isCorrect === true ? points : 0;
+}
+
+/**
  * CLO marks on the raw question-marks scale (plain sums only).
  *
  * Each question is linked to one CLO. For that CLO:
- *   T = Σ question.points   (max marks of its questions across assessments)
- *   S = Σ earnedPoints      (marks the student scored on those questions)
+ *   T = Σ question.points   (exact marks of its questions)
+ *   S = Σ earnedQuestionMark (the student's marks on those questions)
  * No assessment-weight scaling, no percent-of-max, no splitting across CLOs.
  * Scans without per-question details contribute nothing on this path.
  * If no question–CLO links exist at all, assessments fall back to CLO
@@ -548,13 +593,7 @@ export function computeCloScores(options: {
         const cloId = question?.cloIds[0];
         if (cloId == null || !question) continue;
 
-        const earnedPts = Number(detail.earnedPoints);
-        const earned = Number.isFinite(earnedPts)
-          ? Math.max(0, earnedPts)
-          : detail.isCorrect === true
-            ? question.points
-            : 0;
-        addStudentScore(cloId, scan.studentKey, earned);
+        addStudentScore(cloId, scan.studentKey, earnedQuestionMark(detail, question.points));
       }
     }
   } else {

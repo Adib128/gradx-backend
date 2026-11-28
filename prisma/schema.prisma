@@ -232,6 +232,7 @@ model Student {
 
   @@index([studentId])
   @@index([courseId])
+  @@index([courseId, departement, section])
   @@index([courseAnswerSheetId])
   @@map("students")
 }
@@ -623,6 +624,7 @@ model Assessment {
 
   @@index([courseId])
   @@index([tenantId])
+  @@index([tenantId, courseId])
   @@index([type])
   @@map("assessments")
 }
@@ -663,6 +665,7 @@ model GradingScan {
   @@index([assessmentId])
   @@index([courseAnswerSheetId])
   @@index([tenantId])
+  @@index([tenantId, assessmentId, status, confirmedAt])
   @@index([graderUserId])
   @@index([detectedStudentId])
   @@index([studentId])

@@ -22,14 +22,15 @@ import { JwtAuthGuard } from 'src/auth/guards/jwt-auth.guard';
 import { GenerateContentDto } from './dto/generate-content.dto';
 import { TopicContentService } from './topic-content.service';
 
-type UploadMaterialParam = 'lecture' | 'slides' | 'lab';
+type UploadMaterialParam = 'lecture' | 'slides' | 'lab' | 'tutorial';
 
-function toMaterialType(type: string): 'LECTURE' | 'SLIDES' | 'LAB' {
+function toMaterialType(type: string): 'LECTURE' | 'SLIDES' | 'LAB' | 'TUTORIAL' {
   const normalized = type.toLowerCase();
   if (normalized === 'lecture') return 'LECTURE';
   if (normalized === 'slides' || normalized === 'slide') return 'SLIDES';
   if (normalized === 'lab') return 'LAB';
-  throw new BadRequestException('type must be lecture, slides, or lab');
+  if (normalized === 'tutorial') return 'TUTORIAL';
+  throw new BadRequestException('type must be lecture, slides, lab, or tutorial');
 }
 
 @UseGuards(JwtAuthGuard)
@@ -283,9 +284,12 @@ export class TopicContentController {
     const { filePath, fileName, mimeType } =
       await this.topicContentService.getSlidesFile(tenantId, topicId);
 
+    const safeName = fileName.replace(/[\\"\r\n]/g, '_');
+    const encoded = encodeURIComponent(fileName);
+
     return new StreamableFile(createReadStream(filePath), {
-      type: mimeType,
-      disposition: `attachment; filename="${fileName}"`,
+      type: mimeType || 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      disposition: `attachment; filename="${safeName}"; filename*=UTF-8''${encoded}`,
     });
   }
 
@@ -297,9 +301,29 @@ export class TopicContentController {
     const { filePath, fileName, mimeType } =
       await this.topicContentService.getLabFile(tenantId, topicId);
 
+    const safeName = fileName.replace(/[\\"\r\n]/g, '_');
+    const encoded = encodeURIComponent(fileName);
+
     return new StreamableFile(createReadStream(filePath), {
       type: mimeType,
-      disposition: `attachment; filename="${fileName}"`,
+      disposition: `inline; filename="${safeName}"; filename*=UTF-8''${encoded}`,
+    });
+  }
+
+  @Get(':topicId/tutorial-file')
+  async getTutorialFile(
+    @GetUser('tenantId') tenantId: number,
+    @Param('topicId', ParseIntPipe) topicId: number,
+  ) {
+    const { filePath, fileName, mimeType } =
+      await this.topicContentService.getTutorialFile(tenantId, topicId);
+
+    const safeName = fileName.replace(/[\\"\r\n]/g, '_');
+    const encoded = encodeURIComponent(fileName);
+
+    return new StreamableFile(createReadStream(filePath), {
+      type: mimeType,
+      disposition: `inline; filename="${safeName}"; filename*=UTF-8''${encoded}`,
     });
   }
 

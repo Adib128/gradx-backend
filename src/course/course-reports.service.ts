@@ -1,7 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
 import type { Response } from 'express';
 import { PrismaService } from 'prisma/prisma.service';
 import { CourseAIService } from './course-ai.service';
+import { ReportsCacheService } from 'src/common/cache/reports-cache.service';
 import { Prisma } from 'generated/prisma/client';
 import { runWithAiContext } from 'src/common/helpers/openrouter-chat.helper';
 import {
@@ -67,11 +68,35 @@ const TOPIC_CLO_SELECT = {
 } as const;
 
 @Injectable()
-export class CourseReportsService {
+export class CourseReportsService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly courseAIService: CourseAIService,
+    private readonly reportsCache: ReportsCacheService,
   ) {}
+
+  onModuleInit() {
+    this.reportsCache.registerWarmupHandler((tenantId, courseId) =>
+      this.warmCourseSnapshot(tenantId, courseId),
+    );
+  }
+
+  /**
+   * Pre-warms the shared raw snapshot + default report views in Redis
+   * after grading/workbook writes settle.
+   */
+  async warmCourseSnapshot(tenantId: number, courseId: number): Promise<void> {
+    const [course, assessments] = await Promise.all([
+      this.loadCloCourse(tenantId, courseId),
+      this.loadCloAssessments(tenantId, courseId),
+    ]);
+    await this.loadStudentScans(
+      tenantId,
+      assessments.map((assessment) => assessment.id),
+      course.students,
+      courseId,
+    );
+  }
 
   private formatAssessmentSourcesSummary(
     sources: Array<{
@@ -216,61 +241,94 @@ export class CourseReportsService {
     tenantId: number,
     assessmentIds: number[],
     roster: RosterStudent[],
+    courseId?: number,
   ): Promise<SelectedScan[]> {
     if (assessmentIds.length === 0) return [];
-    const scans = await this.prisma.gradingScan.findMany({
-      where: {
-        tenantId,
-        assessmentId: { in: assessmentIds },
-        status: 'COMPLETED',
-        confirmedAt: { not: null },
-      },
-      select: {
-        id: true,
-        assessmentId: true,
-        score: true,
-        maxScore: true,
-        studentId: true,
-        matchedStudentCode: true,
-        detectedStudentId: true,
-        decodedFormId: true,
-        questionDetails: true,
-      },
-      orderBy: [{ confirmedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
-    });
-    return selectStudentScans(
-      scans
+    const fetchRawScans = async () => {
+      const scans = await this.prisma.gradingScan.findMany({
+        where: {
+          tenantId,
+          assessmentId: { in: assessmentIds },
+          status: 'COMPLETED',
+          confirmedAt: { not: null },
+        },
+        select: {
+          id: true,
+          assessmentId: true,
+          score: true,
+          maxScore: true,
+          studentId: true,
+          matchedStudentCode: true,
+          detectedStudentId: true,
+          decodedFormId: true,
+          questionDetails: true,
+        },
+        orderBy: [{ confirmedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+      });
+      return scans
         .filter((scan) => scan.assessmentId != null)
         .map((scan) => ({
           ...scan,
           assessmentId: scan.assessmentId as number,
-        })),
-      roster,
-    );
+        }));
+    };
+
+    const rawScans =
+      courseId != null
+        ? await this.reportsCache.getOrSet(
+            tenantId,
+            courseId,
+            `snapshot:raw-scans:${[...assessmentIds].sort((a, b) => a - b).join(',')}`,
+            fetchRawScans,
+          )
+        : await fetchRawScans();
+
+    return selectStudentScans(rawScans, roster);
   }
 
   private async loadCloCourse(tenantId: number, courseId: number) {
-    const course = await this.prisma.course.findFirst({
-      where: { id: courseId, tenantId },
-      include: {
-        clos: { orderBy: { id: 'asc' } },
-        students: {
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      'snapshot:clo-course',
+      async () => {
+        const course = await this.prisma.course.findFirst({
+          where: { id: courseId, tenantId },
           select: {
             id: true,
-            studentId: true,
-            name: true,
-            section: true,
-            departement: true,
+            passRate: true,
+            gradeBands: true,
+            assessmentPlan: true,
+            clos: {
+              orderBy: { id: 'asc' },
+              select: {
+                id: true,
+                code: true,
+                category: true,
+                programCLOCode: true,
+                description: true,
+                assessmentMethods: true,
+              },
+            },
+            students: {
+              select: {
+                id: true,
+                studentId: true,
+                name: true,
+                section: true,
+                departement: true,
+              },
+              orderBy: { studentId: 'asc' },
+            },
+            topics: TOPIC_CLO_SELECT,
           },
-          orderBy: { studentId: 'asc' },
-        },
-        topics: TOPIC_CLO_SELECT,
+        });
+        if (!course) {
+          throw new NotFoundException('Course not found.');
+        }
+        return course;
       },
-    });
-    if (!course) {
-      throw new NotFoundException('Course not found.');
-    }
-    return course;
+    );
   }
 
   private withFilteredRoster<
@@ -299,14 +357,20 @@ export class CourseReportsService {
   }
 
   private loadCloAssessments(tenantId: number, courseId: number, assessmentId?: number) {
-    return this.prisma.assessment.findMany({
-      where: {
-        courseId,
-        tenantId,
-        ...(assessmentId ? { id: assessmentId } : {}),
-      },
-      select: CLO_ASSESSMENT_SELECT,
-    });
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      `snapshot:clo-assessments:${assessmentId ?? 'all'}`,
+      () =>
+        this.prisma.assessment.findMany({
+          where: {
+            courseId,
+            tenantId,
+            ...(assessmentId ? { id: assessmentId } : {}),
+          },
+          select: CLO_ASSESSMENT_SELECT,
+        }),
+    );
   }
 
   async getCloAchievementReport(
@@ -315,9 +379,17 @@ export class CourseReportsService {
     assessmentId?: number,
     filter?: ReportStudentFilter,
   ) {
-    return (
-      await this.buildCloAchievement(tenantId, courseId, assessmentId, filter)
-    ).report;
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      this.reportsCache.buildScopeKey('clo-achievement', {
+        assessmentId,
+        filter,
+      }),
+      async () =>
+        (await this.buildCloAchievement(tenantId, courseId, assessmentId, filter))
+          .report,
+    );
   }
 
   /**
@@ -326,6 +398,29 @@ export class CourseReportsService {
    * target and the achieved / not achieved counts (same scope as the report).
    */
   async getCloStudentDetailsReport(
+    tenantId: number,
+    courseId: number,
+    assessmentId?: number,
+    filter?: ReportStudentFilter,
+  ) {
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      this.reportsCache.buildScopeKey('clo-student-details', {
+        assessmentId,
+        filter,
+      }),
+      () =>
+        this.computeCloStudentDetailsReport(
+          tenantId,
+          courseId,
+          assessmentId,
+          filter,
+        ),
+    );
+  }
+
+  private async computeCloStudentDetailsReport(
     tenantId: number,
     courseId: number,
     assessmentId?: number,
@@ -520,6 +615,7 @@ export class CourseReportsService {
       tenantId,
       assessments.map((assessment) => assessment.id),
       course.students,
+      courseId,
     );
     // General report (no assessment picked): only assessments that already have
     // confirmed results count. An ungraded assessment would add marks nobody
@@ -570,21 +666,21 @@ export class CourseReportsService {
           description: clo.description,
           maxScore,
           thresholdScore,
-          thresholdLabel: maxScore > 0 ? `${thresholdScore} / ${maxScore}` : '—',
+          thresholdLabel: maxScore > 0 ? `${thresholdScore} / ${maxScore}` : '-',
           avgScore,
           avgScoreLabel:
             avgScore != null && maxScore > 0
               ? `${avgScore} / ${maxScore}`
               : maxScore > 0
-                ? `— / ${maxScore}`
-                : '—',
+                ? `- / ${maxScore}`
+                : '-',
           avgPercent:
             avgScore != null && maxScore > 0 ? round1((avgScore / maxScore) * 100) : null,
           achievementRate,
           studentsMet,
           totalStudents,
           achieved,
-          statusLabel: achieved ? 'Achieved' : 'Not achieved',
+          statusLabel: !hasGradingData ? '-' : achieved ? 'Achieved' : 'Not achieved',
           assessmentSources: cloSources.get(clo.id) ?? [],
           hasGradingData,
         };
@@ -625,6 +721,31 @@ export class CourseReportsService {
    * "Completed" = enrolled students graded on every assessment in scope.
    */
   async getCourseReportData(
+    tenantId: number,
+    courseId: number,
+    options: {
+      assessmentId?: number;
+      language?: ReportLanguage;
+      section?: string;
+      departement?: string;
+      department?: string;
+    } = {},
+  ) {
+    const language = options.language ?? 'en';
+    const filter = normalizeReportStudentFilter(options);
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      this.reportsCache.buildScopeKey('course-report-data', {
+        assessmentId: options.assessmentId,
+        filter,
+        extra: language,
+      }),
+      () => this.computeCourseReportData(tenantId, courseId, options),
+    );
+  }
+
+  private async computeCourseReportData(
     tenantId: number,
     courseId: number,
     options: {
@@ -923,6 +1044,24 @@ export class CourseReportsService {
     assessmentId?: number,
     filter?: ReportStudentFilter,
   ) {
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      this.reportsCache.buildScopeKey('plo-alignment', {
+        assessmentId,
+        filter,
+      }),
+      () =>
+        this.computePloAlignmentReport(tenantId, courseId, assessmentId, filter),
+    );
+  }
+
+  private async computePloAlignmentReport(
+    tenantId: number,
+    courseId: number,
+    assessmentId?: number,
+    filter?: ReportStudentFilter,
+  ) {
     const cloReport = await this.getCloAchievementReport(
       tenantId,
       courseId,
@@ -1041,52 +1180,82 @@ export class CourseReportsService {
   }
 
   private formatPloCategory(category: string | null, ploCode: string) {
+    const letter = ploCode.trim().charAt(0).toUpperCase();
+    if (letter === 'K') return 'Knowledge & Understanding';
+    if (letter === 'S') return 'Skills';
+    if (letter === 'V') return 'Values';
     const normalized = String(category || '').toUpperCase();
     if (normalized.includes('KNOWLEDGE')) return 'Knowledge & Understanding';
     if (normalized.includes('SKILL')) return 'Skills';
     if (normalized.includes('VALUE')) return 'Values';
-    const letter = ploCode.charAt(0).toUpperCase();
-    if (letter === 'K') return 'Knowledge & Understanding';
-    if (letter === 'S') return 'Skills';
-    if (letter === 'V') return 'Values';
-    return category || '—';
+    return category || '-';
   }
 
   private async loadScoreCourse(tenantId: number, courseId: number, assessmentId?: number) {
-    const course = await this.prisma.course.findFirst({
-      where: { id: courseId, tenantId },
-      select: {
-        id: true,
-        passRate: true,
-        gradeBands: true,
-        assessmentPlan: true,
-        students: {
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      `snapshot:score-course:${assessmentId ?? 'all'}`,
+      async () => {
+        const course = await this.prisma.course.findFirst({
+          where: { id: courseId, tenantId },
           select: {
             id: true,
-            studentId: true,
-            section: true,
-            departement: true,
+            passRate: true,
+            gradeBands: true,
+            assessmentPlan: true,
+            students: {
+              select: {
+                id: true,
+                studentId: true,
+                section: true,
+                departement: true,
+              },
+            },
+            assessments: {
+              where: assessmentId ? { id: assessmentId } : undefined,
+              select: {
+                id: true,
+                title: true,
+                type: true,
+                totalMarks: true,
+                percentage: true,
+              },
+            },
           },
-        },
-        assessments: {
-          where: assessmentId ? { id: assessmentId } : undefined,
-          select: {
-            id: true,
-            title: true,
-            type: true,
-            totalMarks: true,
-            percentage: true,
-          },
-        },
+        });
+        if (!course) {
+          throw new NotFoundException('Course not found.');
+        }
+        return course;
       },
-    });
-    if (!course) {
-      throw new NotFoundException('Course not found.');
-    }
-    return course;
+    );
   }
 
   async getGradeDistributionReport(
+    tenantId: number,
+    courseId: number,
+    assessmentId?: number,
+    filter?: ReportStudentFilter,
+  ) {
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      this.reportsCache.buildScopeKey('grade-distribution', {
+        assessmentId,
+        filter,
+      }),
+      () =>
+        this.computeGradeDistributionReport(
+          tenantId,
+          courseId,
+          assessmentId,
+          filter,
+        ),
+    );
+  }
+
+  private async computeGradeDistributionReport(
     tenantId: number,
     courseId: number,
     assessmentId?: number,
@@ -1104,6 +1273,7 @@ export class CourseReportsService {
       tenantId,
       course.assessments.map((assessment) => assessment.id),
       course.students,
+      courseId,
     );
 
     const scores = Array.from(computeStudentTotals(scans, weights).values());
@@ -1211,6 +1381,24 @@ export class CourseReportsService {
     assessmentId?: number,
     filter?: ReportStudentFilter,
   ) {
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      this.reportsCache.buildScopeKey('assessments', {
+        assessmentId,
+        filter,
+      }),
+      () =>
+        this.computeAssessmentsReport(tenantId, courseId, assessmentId, filter),
+    );
+  }
+
+  private async computeAssessmentsReport(
+    tenantId: number,
+    courseId: number,
+    assessmentId?: number,
+    filter?: ReportStudentFilter,
+  ) {
     const course = this.withFilteredRoster(
       await this.loadScoreCourse(tenantId, courseId, assessmentId),
       filter,
@@ -1219,6 +1407,7 @@ export class CourseReportsService {
       tenantId,
       course.assessments.map((assessment) => assessment.id),
       course.students,
+      courseId,
     );
 
     const orderedAssessments = [...course.assessments].sort((a, b) => {
@@ -1314,6 +1503,29 @@ export class CourseReportsService {
     assessmentId?: number,
     filter?: ReportStudentFilter,
   ) {
+    return this.reportsCache.getOrSet(
+      tenantId,
+      courseId,
+      this.reportsCache.buildScopeKey('student-results', {
+        assessmentId,
+        filter,
+      }),
+      () =>
+        this.computeStudentResultsReport(
+          tenantId,
+          courseId,
+          assessmentId,
+          filter,
+        ),
+    );
+  }
+
+  private async computeStudentResultsReport(
+    tenantId: number,
+    courseId: number,
+    assessmentId?: number,
+    filter?: ReportStudentFilter,
+  ) {
     const course = this.withFilteredRoster(
       await this.loadCloCourse(tenantId, courseId),
       filter,
@@ -1335,6 +1547,7 @@ export class CourseReportsService {
       tenantId,
       orderedAssessments.map((assessment) => assessment.id),
       course.students,
+      courseId,
     );
 
     const scanByStudent = new Map<string, Map<number, SelectedScan>>();

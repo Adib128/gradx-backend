@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
 import type { Response } from 'express';
-import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PrismaService } from 'prisma/prisma.service';
 import { GenerateContentDto } from './dto/generate-content.dto';
@@ -168,7 +168,7 @@ type UploadedFileMeta = {
   mimeType: string;
 };
 
-type UploadMaterialType = 'LECTURE' | 'SLIDES' | 'LAB';
+type UploadMaterialType = 'LECTURE' | 'SLIDES' | 'LAB' | 'TUTORIAL';
 
 const DOCUMENT_MIME = new Set([
   'application/pdf',
@@ -208,6 +208,7 @@ function isPdfFile(mimeType: string, originalName: string) {
 function folderForType(type: UploadMaterialType) {
   if (type === 'SLIDES') return 'slide-uploads';
   if (type === 'LAB') return 'lab-uploads';
+  if (type === 'TUTORIAL') return 'tutorial-uploads';
   return 'lecture-uploads';
 }
 
@@ -632,8 +633,14 @@ export class TopicContentService {
         );
       }
     } else if (!isDocumentFile(mimeType, originalName)) {
+      const label =
+        type === 'LAB'
+          ? 'Lab manual'
+          : type === 'TUTORIAL'
+            ? 'Tutorial'
+            : 'Lecture';
       throw new BadRequestException(
-        `${type === 'LAB' ? 'Lab manual' : 'Lecture'} must be a Word or PDF file (.doc, .docx, .pdf).`,
+        `${label} must be a Word or PDF file (.doc, .docx, .pdf).`,
       );
     }
 
@@ -737,6 +744,10 @@ export class TopicContentService {
     return this.getUploadedMaterialFile(tenantId, topicId, 'LAB');
   }
 
+  async getTutorialFile(tenantId: number, topicId: number) {
+    return this.getUploadedMaterialFile(tenantId, topicId, 'TUTORIAL');
+  }
+
   private async getUploadedMaterialFile(
     tenantId: number,
     topicId: number,
@@ -769,8 +780,20 @@ export class TopicContentService {
       );
     }
 
+    const absolutePath = join(process.cwd(), meta.filePath);
+    try {
+      await access(absolutePath);
+    } catch {
+      // Common when the file was uploaded on another machine that shares Neon
+      // (metadata exists, binary does not). Force a clear 404 so the UI can
+      // ask the teacher to re-upload instead of failing inside createReadStream.
+      throw new NotFoundException(
+        `Uploaded ${type.toLowerCase()} file is missing on this server. Please upload it again.`,
+      );
+    }
+
     return {
-      filePath: join(process.cwd(), meta.filePath),
+      filePath: absolutePath,
       fileName: meta.fileName,
       mimeType: meta.mimeType,
     };

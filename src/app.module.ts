@@ -21,10 +21,13 @@ import { PackageModule } from './package/package.module';
 import { AiUsageModule } from './ai-usage/ai-usage.module';
 import { GenerationPlansModule } from './generation-plans/generation-plans.module';
 import { TenantBrandingModule } from './tenant-branding/tenant-branding.module';
+import { ReportsCacheModule } from './common/cache/reports-cache.module';
+import { ReportsCacheInvalidationInterceptor } from './common/cache/reports-cache-invalidation.interceptor';
 
 @Module({
   imports: [
     PrismaModule,
+    ReportsCacheModule,
     AiUsageModule,
     AuthModule,
     ConfigModule.forRoot({ isGlobal: true }),
@@ -65,6 +68,10 @@ import { TenantBrandingModule } from './tenant-branding/tenant-branding.module';
     {
       provide: APP_INTERCEPTOR,
       useClass: ResponseInterceptor,
+    },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: ReportsCacheInvalidationInterceptor,
     },
   ],
 })
