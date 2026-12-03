@@ -12,11 +12,12 @@ import { CourseSurveyService } from './course-survey.service';
 import { CourseSurveyController } from './course-survey.controller';
 import { PublicSurveyController } from './public-survey.controller';
 import { ReferenceVectorModule } from 'src/reference-vector/reference-vector.module';
+import { COURSE_EXTRACTION_QUEUE } from './course.constants';
 
 @Module({
   imports: [
     BullModule.registerQueue({
-      name: 'course-extraction',
+      name: COURSE_EXTRACTION_QUEUE,
     }),
     ReferenceVectorModule,
   ],

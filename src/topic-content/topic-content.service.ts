@@ -27,8 +27,11 @@ import { ErrorMessageKey } from 'src/common/constants/error-message';
 import { generationErrorPayload } from 'src/common/helpers/generation-error.helper';
 import { detectContentLanguage } from './utils/content-language.util';
 import { withDbRetry } from 'src/common/helpers/db-retry.helper';
+import { BULL_GENERATION_JOB_RETENTION } from 'src/common/constants/bull-job.constants';
 import { GenerationPlansService } from 'src/generation-plans/generation-plans.service';
 import { runWithAiContext } from 'src/common/helpers/openrouter-chat.helper';
+import { TOPIC_CONTENT_QUEUE } from './topic-content.constants';
+import { PartialSaveThrottle } from './utils/partial-save-throttle.util';
 
 /** Slide decks and lab/tutorial manuals skip the draft/accept review cycle entirely. */
 const ALWAYS_ACCEPTED_TYPES = new Set<ContentType>(['SLIDES', 'LAB', 'TUTORIAL']);
@@ -219,7 +222,7 @@ export class TopicContentService {
 
   constructor(
     private readonly prisma: PrismaService,
-    @InjectQueue('topic-content-generation')
+    @InjectQueue(TOPIC_CONTENT_QUEUE)
     private readonly contentQueue: Queue,
     private readonly topicContentAiService: TopicContentAiService,
     private readonly generationPlans: GenerationPlansService,
@@ -239,12 +242,11 @@ export class TopicContentService {
     );
 
     const job = await this.contentQueue.add(
-      'topic-content-generation',
+      TOPIC_CONTENT_QUEUE,
       contentGeneration,
       {
         attempts: 3,
-        removeOnComplete: false,
-        removeOnFail: false,
+        ...BULL_GENERATION_JOB_RETENTION,
       },
     );
 
@@ -294,17 +296,8 @@ export class TopicContentService {
       throw new NotFoundException(ErrorMessageKey.TOPIC_NOT_FOUND);
     }
 
+    // Optional uploaded/legacy lecture notes used as context for slides/lab.
     const lectureContent = topic.topicContents[0];
-
-    if (
-      (generationContentDto.type === 'SLIDES' ||
-        generationContentDto.type === 'LAB') &&
-      !lectureContent?.content
-    ) {
-      throw new NotFoundException(
-        ErrorMessageKey.TOPIC_CONTENT_LECTURE_REQUIRED,
-      );
-    }
 
     const cloDescriptions = topic.course.clos.map((clo) => clo.description);
     const requestedLanguage = generationContentDto.contentLanguage;
@@ -1328,6 +1321,7 @@ export class TopicContentService {
               this.topicContentAiService,
             );
 
+      const partialThrottle = new PartialSaveThrottle();
       const result = await runWithAiContext(
         {
           userId,
@@ -1339,7 +1333,10 @@ export class TopicContentService {
           run(job, async (progress) => {
             if (abort.signal.aborted) return;
             this.writeSse(res, 'progress', progress);
-            if (progress.partial) {
+            if (
+              progress.partial &&
+              partialThrottle.shouldSave(progress.percent)
+            ) {
               await this.savePartialContent(
                 topicId,
                 job.courseId,

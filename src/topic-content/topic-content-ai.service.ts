@@ -4,11 +4,13 @@ import OpenAI from 'openai';
 import { ContentGenerationJob } from './interfaces/content-generation-job.interface';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
-import { OPENROUTER_MAX_OUTPUT_TOKENS } from 'src/common/constants/openrouter';
+import {
+  OPENROUTER_MAX_OUTPUT_TOKENS,
+  resolveOpenRouterModel,
+} from 'src/common/constants/openrouter';
 import { createChatCompletion } from 'src/common/helpers/openrouter-chat.helper';
 import { parseJsonObject } from 'src/slide-studio/utils/ndjson-stream.util';
-import { LECTURE_PROMPT, QUIZ_PROMPT, LAB_PROMPT } from './prompts';
-import { LECTURE_SYSTEM_PROMPT } from './prompts/lecture.prompt';
+import { QUIZ_PROMPT, LAB_PROMPT } from './prompts';
 import {
   SLIDES_SYSTEM_PROMPT,
   SLIDES_PROMPT,
@@ -45,13 +47,6 @@ import type {
 } from './interfaces/college-document-job.interface';
 import { QUIZ_SYSTEM_PROMPT } from './prompts/quiz.prompt';
 import {
-  LECTURE_CLOSING_PROMPT,
-  LECTURE_MODULE_PROMPT,
-  LECTURE_OVERVIEW_PROMPT,
-  LECTURE_PLAN_PROMPT,
-  LECTURE_STREAM_SYSTEM,
-} from './prompts/lecture-stream.prompt';
-import {
   compactLectureForSlides,
   normalizeAndPaginateSlideDeck,
   fitSlideDeckToTarget,
@@ -77,15 +72,6 @@ type CourseReferenceLike = {
     filePath?: string | null;
     mimeType?: string | null;
   }> | null;
-};
-
-export type LectureStreamProgress = {
-  stage: 'plan' | 'overview' | 'module' | 'assessment' | 'done';
-  percent: number;
-  moduleIndex?: number;
-  moduleCount?: number;
-  message: string;
-  partial: Record<string, unknown>;
 };
 
 type LectureDiagram = {
@@ -233,13 +219,14 @@ export class TopicContentAiService {
       apiKey: this.config.get<string>('OPENROUTER_API_KEY'),
       baseURL: this.config.get<string>('OPENROUTER_BASE_URL'),
     });
-    this.model = this.config.get<string>('OPENROUTER_MODEL')!;
+    this.model = resolveOpenRouterModel(
+      this.config.get<string>('OPENROUTER_MODEL'),
+    );
   }
 
   async generate(type: ContentType, data: ContentGenerationJob): Promise<any> {
     if (type === 'LECTURE') {
-      // Prefer generateLectureStreaming from the processor so progress can stream.
-      return this.generateLectureStreaming(data);
+      throw new BadRequestException(ErrorMessageKey.TOPIC_CONTENT_UNSUPPORTED_TYPE);
     }
 
     if (type === 'SLIDES') {
@@ -253,18 +240,16 @@ export class TopicContentAiService {
     const promptMap: Partial<Record<ContentType, string>> = {
       QUIZ: QUIZ_PROMPT(data),
       LAB: LAB_PROMPT(data),
-      LECTURE: LECTURE_PROMPT(data),
     };
 
     const systemMap: Partial<Record<ContentType, string>> = {
-      LECTURE: LECTURE_SYSTEM_PROMPT,
       QUIZ: QUIZ_SYSTEM_PROMPT,
       LAB: LAB_SYSTEM_PROMPT,
     };
 
     const prompt = promptMap[type];
     if (!prompt)
-      throw new BadRequestException(`Content type ${type} not supported yet`);
+      throw new BadRequestException(ErrorMessageKey.TOPIC_CONTENT_UNSUPPORTED_TYPE);
 
     return this.chatJson(
       systemMap[type] ??
@@ -509,182 +494,6 @@ export class TopicContentAiService {
     return deck;
   }
 
-  async generateLectureStreaming(
-    data: ContentGenerationJob,
-    onProgress?: (progress: LectureStreamProgress) => Promise<void> | void,
-  ): Promise<Record<string, unknown>> {
-    const emit = async (progress: LectureStreamProgress) => {
-      if (onProgress) await onProgress(progress);
-    };
-
-    await emit({
-      stage: 'plan',
-      percent: 5,
-      message: 'Planning lecture structure…',
-      partial: {
-        metadata: {
-          targetTopic: data.topicTitle,
-          noteType: data.courseNoteType,
-          audienceTier: data.audience,
-          depthProfile: data.contentDepth,
-          difficultyLevel: data.difficulty,
-          qualityComplianceMode: data.aiQualityMode,
-        },
-        lectureOverview: null,
-        modules: [],
-        comprehensiveAssessment: [],
-        providedReferences: [],
-        streamStatus: 'planning',
-      },
-    });
-
-    const visionImages = await this.loadReferenceVisionImages(data.references);
-
-    const planRaw = await this.chatJson(
-      LECTURE_STREAM_SYSTEM,
-      LECTURE_PLAN_PROMPT(data),
-      visionImages,
-    );
-    const planModules = this.normalizePlanModules(planRaw);
-    const moduleCount = planModules.length;
-
-    let partial: Record<string, unknown> = {
-      metadata: {
-        targetTopic: data.topicTitle,
-        noteType: data.courseNoteType,
-        audienceTier: data.audience,
-        depthProfile: data.contentDepth,
-        difficultyLevel: data.difficulty,
-        qualityComplianceMode: data.aiQualityMode,
-      },
-      lectureOverview: null,
-      modules: [],
-      comprehensiveAssessment: [],
-      providedReferences: [],
-      streamStatus: 'overview',
-      plannedModules: planModules,
-    };
-
-    await emit({
-      stage: 'overview',
-      percent: 15,
-      moduleCount,
-      message: 'Writing lecture overview…',
-      partial,
-    });
-
-    const overviewRaw = await this.chatJson(
-      LECTURE_STREAM_SYSTEM,
-      LECTURE_OVERVIEW_PROMPT(data, { modules: planModules }),
-      visionImages,
-    );
-
-    partial = {
-      ...partial,
-      metadata: overviewRaw?.metadata ?? partial.metadata,
-      lectureOverview: overviewRaw?.lectureOverview ?? null,
-      streamStatus: 'modules',
-    };
-
-    await emit({
-      stage: 'overview',
-      percent: 25,
-      moduleCount,
-      message: 'Overview ready. Generating modules…',
-      partial,
-    });
-
-    const modules: any[] = [];
-    for (let i = 0; i < planModules.length; i++) {
-      const planModule = planModules[i];
-      const percent = 25 + Math.round(((i + 1) / (moduleCount + 1)) * 60);
-
-      await emit({
-        stage: 'module',
-        percent: Math.min(percent - 5, 85),
-        moduleIndex: planModule.moduleIndex,
-        moduleCount,
-        message: `Generating module ${planModule.moduleIndex} of ${moduleCount}: ${planModule.title}`,
-        partial: {
-          ...partial,
-          modules: [...modules],
-          streamStatus: `module_${planModule.moduleIndex}`,
-        },
-      });
-
-      const moduleRaw = await this.chatJson(
-        LECTURE_STREAM_SYSTEM,
-        LECTURE_MODULE_PROMPT(
-          data,
-          planModule,
-          modules.map((m) => String(m?.title ?? '')),
-        ),
-        visionImages,
-      );
-
-      const moduleObj = {
-        ...moduleRaw,
-        moduleIndex: planModule.moduleIndex,
-        title: moduleRaw?.title || planModule.title,
-      };
-      modules.push(moduleObj);
-
-      partial = {
-        ...partial,
-        modules: [...modules],
-        streamStatus: `module_${planModule.moduleIndex}_done`,
-      };
-
-      await emit({
-        stage: 'module',
-        percent: Math.min(percent, 88),
-        moduleIndex: planModule.moduleIndex,
-        moduleCount,
-        message: `Module ${planModule.moduleIndex} of ${moduleCount} ready`,
-        partial,
-      });
-    }
-
-    await emit({
-      stage: 'assessment',
-      percent: 92,
-      moduleCount,
-      message: 'Writing assessment and references…',
-      partial: { ...partial, streamStatus: 'assessment' },
-    });
-
-    const closingRaw = await this.chatJson(
-      LECTURE_STREAM_SYSTEM,
-      LECTURE_CLOSING_PROMPT(
-        data,
-        modules.map((m) => ({
-          moduleIndex: Number(m.moduleIndex),
-          title: String(m.title ?? ''),
-        })),
-      ),
-      visionImages,
-    );
-
-    const finalContent: Record<string, unknown> = {
-      ...partial,
-      comprehensiveAssessment: closingRaw?.comprehensiveAssessment ?? [],
-      providedReferences: closingRaw?.providedReferences ?? [],
-      streamStatus: 'done',
-    };
-    delete finalContent.plannedModules;
-    delete finalContent.academicReviewVerification;
-
-    await emit({
-      stage: 'done',
-      percent: 100,
-      moduleCount,
-      message: 'Lecture generation complete',
-      partial: finalContent,
-    });
-
-    return finalContent;
-  }
-
   async generateLabStreaming(
     data: ContentGenerationJob,
     onProgress?: (progress: LabStreamProgress) => Promise<void> | void,
@@ -854,76 +663,14 @@ export class TopicContentAiService {
    * output use placeholder plan items so reviewers still see the template.
    */
   previewPrompts(data: ContentGenerationJob) {
-    const type = String(data.type || 'LECTURE').toUpperCase() as ContentType;
+    const type = String(data.type || 'SLIDES').toUpperCase() as ContentType;
     const model = this.model;
 
     if (type === 'LECTURE') {
-      const placeholderModules = [
-        {
-          moduleIndex: 1,
-          title: '<module title from plan stage>',
-        },
-        {
-          moduleIndex: 2,
-          title: '<module title from plan stage>',
-        },
-        {
-          moduleIndex: 3,
-          title: '<module title from plan stage>',
-        },
-      ];
-
-      return {
-        type,
-        model,
-        note: 'Lecture generation sends several sequential chats. Stage 1 (plan) is exact; later stages are filled after the model returns a module plan.',
-        prompts: [
-          {
-            id: 'system',
-            role: 'system',
-            title: 'System',
-            dependent: false,
-            content: LECTURE_STREAM_SYSTEM,
-          },
-          {
-            id: 'plan',
-            role: 'user',
-            title: '1 · Plan modules',
-            dependent: false,
-            content: LECTURE_PLAN_PROMPT(data),
-          },
-          {
-            id: 'overview',
-            role: 'user',
-            title: '2 · Overview (after plan)',
-            dependent: true,
-            content: LECTURE_OVERVIEW_PROMPT(data, {
-              modules: placeholderModules,
-            }),
-          },
-          {
-            id: 'module',
-            role: 'user',
-            title: '3 · Each module (repeated per planned module)',
-            dependent: true,
-            content: LECTURE_MODULE_PROMPT(
-              data,
-              placeholderModules[0],
-              [],
-            ),
-          },
-          {
-            id: 'closing',
-            role: 'user',
-            title: '4 · Assessment & references',
-            dependent: true,
-            content: LECTURE_CLOSING_PROMPT(data, placeholderModules),
-          },
-        ],
-      };
+      throw new BadRequestException(ErrorMessageKey.TOPIC_CONTENT_UNSUPPORTED_TYPE);
     }
 
-    if (type === 'SLIDES') {
+        if (type === 'SLIDES') {
       const compactLecture = compactLectureForSlides(
         data.sourceLectureContent,
       );
@@ -1062,36 +809,6 @@ export class TopicContentAiService {
     );
   }
 
-  private normalizePlanModules(planRaw: any): Array<{
-    moduleIndex: number;
-    title: string;
-  }> {
-    const rawModules = Array.isArray(planRaw?.modules) ? planRaw.modules : [];
-    let modules = rawModules
-      .map((m: any, index: number) => ({
-        moduleIndex: Number(m?.moduleIndex) || index + 1,
-        title: String(m?.title ?? `Module ${index + 1}`).trim(),
-      }))
-      .filter((m: { title: string }) => m.title.length > 0);
-
-    if (modules.length === 0) {
-      modules = [
-        { moduleIndex: 1, title: 'Core Concepts and Definitions' },
-        { moduleIndex: 2, title: 'Methods and Worked Applications' },
-        { moduleIndex: 3, title: 'Analysis, Edge Cases, and Practice' },
-      ];
-    }
-
-    const count = Math.min(
-      5,
-      Math.max(2, Number(planRaw?.moduleCount) || modules.length),
-    );
-    return modules.slice(0, count).map((m, index) => ({
-      moduleIndex: index + 1,
-      title: m.title,
-    }));
-  }
-
   private async loadReferenceVisionImages(
     references: CourseReferenceLike[] | null | undefined,
   ): Promise<ReferenceVisionImage[]> {
@@ -1159,10 +876,10 @@ export class TopicContentAiService {
           ] as OpenAI.Chat.Completions.ChatCompletionContentPart[])
         : `${prompt}${figureNotes}`;
 
-    const primary = options.model || this.model;
-    const fallbacks = (options.fallbackModels ?? []).filter(
-      (candidate) => candidate && candidate !== primary,
-    );
+    const primary = resolveOpenRouterModel(options.model || this.model);
+    const fallbacks = (options.fallbackModels ?? [])
+      .map((candidate) => resolveOpenRouterModel(candidate))
+      .filter((candidate) => candidate && candidate !== primary);
     const maxTokens =
       options.maxTokens && Number.isFinite(options.maxTokens)
         ? Math.max(2048, Math.round(options.maxTokens))

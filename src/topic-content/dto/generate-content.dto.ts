@@ -18,7 +18,8 @@ const GenerateContentFields: ZodFieldsFromInterface<ContentGenerationJob> = {
   topicNumber: z.number(),
 
   // Explicit Endpoint validation options
-  type: z.enum(['LECTURE', 'SLIDES', 'QUIZ', 'LAB']),
+  // LECTURE AI generation was removed; use Slide Studio / uploads instead.
+  type: z.enum(['SLIDES', 'QUIZ', 'LAB', 'TUTORIAL']),
 
   // Base details
   topicTitle: z.string().min(1),

@@ -54,11 +54,7 @@ const MESSAGE_ALIASES: Array<{ pattern: RegExp; key: ErrorMessageKey }> = [
     key: ErrorMessageKey.COURSE_EXTRACT_INVALID_DOCX,
   },
   {
-    pattern: /generate and accept lecture|lecture content before/i,
-    key: ErrorMessageKey.TOPIC_CONTENT_LECTURE_REQUIRED,
-  },
-  {
-    pattern: /content type .+ not supported|type must be lecture/i,
+    pattern: /content type .+ not supported|unsupported type|TOPIC_CONTENT_UNSUPPORTED_TYPE/i,
     key: ErrorMessageKey.TOPIC_CONTENT_UNSUPPORTED_TYPE,
   },
   {

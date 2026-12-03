@@ -1,36 +1,65 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { Logger } from '@nestjs/common';
 import { TopicContentAiService } from '../topic-content-ai.service';
 import { Job } from 'bullmq';
 import { ContentGenerationJob } from '../interfaces/content-generation-job.interface';
 import { TopicContentService } from '../topic-content.service';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
 import { runWithAiContext } from 'src/common/helpers/openrouter-chat.helper';
+import {
+  TOPIC_CONTENT_QUEUE,
+  TOPIC_CONTENT_QUEUE_CONCURRENCY,
+} from '../topic-content.constants';
+import { PartialSaveThrottle } from '../utils/partial-save-throttle.util';
 
-@Processor('topic-content-generation', {
+@Processor(TOPIC_CONTENT_QUEUE, {
+  concurrency: TOPIC_CONTENT_QUEUE_CONCURRENCY,
   lockDuration: 15 * 60 * 1000,
   stalledInterval: 60 * 1000,
   maxStalledCount: 2,
 })
 export class ContentGeneratonProcessor extends WorkerHost {
+  private readonly logger = new Logger(ContentGeneratonProcessor.name);
+
   constructor(
     private readonly topicContentAiService: TopicContentAiService,
     private readonly topicContentService: TopicContentService,
   ) {
     super();
+    this.logger.log(
+      `Topic content worker concurrency=${TOPIC_CONTENT_QUEUE_CONCURRENCY}`,
+    );
   }
 
   private assertNotCancelled(job: Job<ContentGenerationJob>) {
     this.topicContentService.assertGenerationNotCancelled(job.id);
   }
 
+  private async maybeSavePartial(
+    throttle: PartialSaveThrottle,
+    job: Job<ContentGenerationJob>,
+    type: ContentGenerationJob['type'],
+    partial: unknown,
+    percent?: number,
+  ) {
+    if (!throttle.shouldSave(percent) || partial == null) return;
+    await this.topicContentService.savePartialContent(
+      job.data.topicId,
+      job.data.courseId,
+      job.data.tenantId,
+      type,
+      partial,
+    );
+  }
+
   async process(job: Job<ContentGenerationJob>) {
     const purposeByType: Record<string, string> = {
-      LECTURE: 'topic_lecture',
       SLIDES: 'topic_slides',
       LAB: 'topic_lab',
       TUTORIAL: 'topic_tutorial',
       QUIZ: 'topic_quiz',
     };
+    const partialThrottle = new PartialSaveThrottle();
 
     return runWithAiContext(
       {
@@ -41,34 +70,6 @@ export class ContentGeneratonProcessor extends WorkerHost {
       async () => {
         try {
           this.assertNotCancelled(job);
-
-          if (job.data.type === 'LECTURE') {
-            const result =
-              await this.topicContentAiService.generateLectureStreaming(
-                job.data,
-                async (progress) => {
-                  this.assertNotCancelled(job);
-                  await job.updateProgress(progress);
-                  await this.topicContentService.savePartialContent(
-                    job.data.topicId,
-                    job.data.courseId,
-                    job.data.tenantId,
-                    job.data.type,
-                    progress.partial,
-                  );
-                },
-              );
-
-            this.assertNotCancelled(job);
-            await this.topicContentService.saveContent(
-              job.data.topicId,
-              job.data.courseId,
-              job.data.tenantId,
-              job.data.type,
-              result,
-            );
-            return result;
-          }
 
           if (job.data.type === 'SLIDES') {
             const result = await this.topicContentAiService.generateSlides(
@@ -81,12 +82,12 @@ export class ContentGeneratonProcessor extends WorkerHost {
                   message: progress.message,
                   partial: progress.partial,
                 });
-                await this.topicContentService.savePartialContent(
-                  job.data.topicId,
-                  job.data.courseId,
-                  job.data.tenantId,
+                await this.maybeSavePartial(
+                  partialThrottle,
+                  job,
                   'SLIDES',
                   progress.partial,
+                  progress.percent,
                 );
               },
             );
@@ -108,12 +109,12 @@ export class ContentGeneratonProcessor extends WorkerHost {
               async (progress) => {
                 this.assertNotCancelled(job);
                 await job.updateProgress(progress);
-                await this.topicContentService.savePartialContent(
-                  job.data.topicId,
-                  job.data.courseId,
-                  job.data.tenantId,
+                await this.maybeSavePartial(
+                  partialThrottle,
+                  job,
                   'LAB',
                   progress.partial,
+                  progress.percent,
                 );
               },
             );

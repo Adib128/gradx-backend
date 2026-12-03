@@ -236,3 +236,140 @@ function sanitizeReferenceFigures(value: unknown) {
 
   return figures.length > 0 ? figures : null;
 }
+
+/**
+ * Course page payloads must not ship full chapter bodies (often multi‑MB).
+ * Keep titles, page ranges, counts, and file metadata for the Topics UI.
+ */
+export function slimReferencesForClient(
+  references: unknown,
+): Array<Record<string, unknown>> {
+  if (!Array.isArray(references)) return [];
+
+  return references
+    .filter((reference) => reference && typeof reference === 'object')
+    .map((reference) => {
+      const row = reference as Record<string, unknown>;
+      const chapters = Array.isArray(row.chapters)
+        ? row.chapters
+            .filter((chapter) => chapter && typeof chapter === 'object')
+            .map((chapter) => {
+              const item = chapter as Record<string, unknown>;
+              const content =
+                typeof item.content === 'string' ? item.content : '';
+              const storedCount = Number(item.characterCount);
+              return {
+                name: optionalString(item.name),
+                startPage:
+                  item.startPage != null && Number.isFinite(Number(item.startPage))
+                    ? Math.max(1, Math.round(Number(item.startPage)))
+                    : null,
+                endPage:
+                  item.endPage != null && Number.isFinite(Number(item.endPage))
+                    ? Math.max(1, Math.round(Number(item.endPage)))
+                    : null,
+                characterCount: Number.isFinite(storedCount)
+                  ? Math.max(0, Math.round(storedCount))
+                  : content.length,
+              };
+            })
+        : null;
+
+      return {
+        type: normalizeReferenceType(row.type),
+        title: optionalString(row.title),
+        authors: optionalString(row.authors),
+        publisher: optionalString(row.publisher),
+        fileName: optionalString(row.fileName),
+        filePath: optionalString(row.filePath),
+        mimeType: optionalString(row.mimeType),
+        fileSize:
+          row.fileSize != null && Number.isFinite(Number(row.fileSize))
+            ? Math.max(0, Math.round(Number(row.fileSize)))
+            : null,
+        extractedText: null,
+        chapters,
+        characterCount:
+          row.characterCount != null && Number.isFinite(Number(row.characterCount))
+            ? Math.max(0, Math.round(Number(row.characterCount)))
+            : chapters
+              ? chapters.reduce(
+                  (total, chapter) => total + (chapter.characterCount || 0),
+                  0,
+                )
+              : null,
+        truncated: row.truncated === true ? true : row.truncated === false ? false : null,
+        extractionMethod:
+          row.extractionMethod === 'pdf' || row.extractionMethod === 'docx'
+            ? row.extractionMethod
+            : null,
+        extractedAt: optionalString(row.extractedAt),
+        figures: sanitizeReferenceFigures(row.figures),
+        /** Signals clients / save merge that chapter bodies were stripped. */
+        bodiesOmitted: true,
+      };
+    })
+    .filter((row) => Boolean(row.title));
+}
+
+/**
+ * Prevent slim findOne payloads from wiping stored chapter text on meta save.
+ */
+export function mergeReferencesPreservingBodies(
+  incoming: unknown,
+  existing: unknown,
+): unknown {
+  if (!Array.isArray(incoming)) return incoming;
+  if (!Array.isArray(existing)) return incoming;
+
+  return incoming.map((item, index) => {
+    if (!item || typeof item !== 'object') return item;
+
+    const row = { ...(item as Record<string, unknown>) };
+    const previous =
+      existing[index] && typeof existing[index] === 'object'
+        ? (existing[index] as Record<string, unknown>)
+        : null;
+    const omitBodies = row.bodiesOmitted === true;
+    delete row.bodiesOmitted;
+
+    if (!previous) return row;
+
+    const incomingChapters = Array.isArray(row.chapters) ? row.chapters : null;
+    const previousChapters = Array.isArray(previous.chapters)
+      ? previous.chapters
+      : null;
+
+    if (incomingChapters && previousChapters) {
+      row.chapters = incomingChapters.map((chapter, chapterIndex) => {
+        if (!chapter || typeof chapter !== 'object') return chapter;
+        const next = { ...(chapter as Record<string, unknown>) };
+        const content =
+          typeof next.content === 'string' ? next.content.trim() : '';
+        const prior = previousChapters[chapterIndex];
+        const priorContent =
+          prior &&
+          typeof prior === 'object' &&
+          typeof (prior as Record<string, unknown>).content === 'string'
+            ? String((prior as Record<string, unknown>).content)
+            : '';
+        if ((!content || omitBodies) && priorContent) {
+          next.content = priorContent;
+        }
+        return next;
+      });
+    } else if (omitBodies && previousChapters?.length && !incomingChapters?.length) {
+      row.chapters = previousChapters;
+    }
+
+    const incomingExtracted =
+      typeof row.extractedText === 'string' ? row.extractedText.trim() : '';
+    const previousExtracted =
+      typeof previous.extractedText === 'string' ? previous.extractedText : '';
+    if ((!incomingExtracted || omitBodies) && previousExtracted) {
+      row.extractedText = previousExtracted;
+    }
+
+    return row;
+  });
+}

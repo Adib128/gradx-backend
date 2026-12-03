@@ -5,11 +5,12 @@ import { AssessmentService } from './assessment.service';
 import { AssessmentDownloadController } from './assessment-download.controller';
 import { AssessmentGenerationProcessor } from './processors/assessment-generation.processor';
 import { ReferenceVectorModule } from 'src/reference-vector/reference-vector.module';
+import { ASSESSMENT_QUEUE } from './assessment.constants';
 
 @Module({
   imports: [
     BullModule.registerQueue({
-      name: 'assessment-generation',
+      name: ASSESSMENT_QUEUE,
     }),
     ReferenceVectorModule,
   ],

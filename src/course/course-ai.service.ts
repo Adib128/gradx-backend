@@ -13,7 +13,10 @@ import { CLO_ANALYSIS_ALL_PROMPT } from './prompts/clo-analysis-all.prompt';
 import { inflateRawSync } from 'zlib';
 import { createHash } from 'crypto';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
-import { OPENROUTER_MAX_OUTPUT_TOKENS } from 'src/common/constants/openrouter';
+import {
+  OPENROUTER_MAX_OUTPUT_TOKENS,
+  resolveOpenRouterModel,
+} from 'src/common/constants/openrouter';
 import {
   createChatCompletion,
   streamChatCompletion,
@@ -96,7 +99,9 @@ export class CourseAIService implements OnModuleDestroy {
       apiKey: this.config.get<string>('OPENROUTER_API_KEY'),
       baseURL: this.config.get<string>('OPENROUTER_BASE_URL'),
     });
-    this.model = this.config.get<string>('OPENROUTER_MODEL')!;
+    this.model = resolveOpenRouterModel(
+      this.config.get<string>('OPENROUTER_MODEL'),
+    );
   }
 
   async onModuleDestroy() {

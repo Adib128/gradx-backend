@@ -98,6 +98,15 @@ export class CourseController {
     return this.courseService.findOne(tenantId, +id, includes);
   }
 
+  /** Full reference documents with chapter bodies (not included in findOne). */
+  @Get(':id/references')
+  getReferences(
+    @GetUser('tenantId') tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.courseService.getReferences(tenantId, id);
+  }
+
   /** pgvector index state of each reference document (aligned with `references`). */
   @Get(':id/references/embeddings')
   getReferenceEmbeddings(

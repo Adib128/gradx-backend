@@ -35,11 +35,24 @@ import {
   allocateQuestionDifficulties,
   normalizeQuestionDifficulty,
 } from './config/difficulty-distribution.config';
+import { allocateEqualIntegerMarks } from './utils/allocate-question-marks.util';
 import { Prisma } from 'generated/prisma/client';
 import { requireTenantId } from 'src/common/helpers/require-tenant.helper';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
-import { OPENROUTER_MAX_OUTPUT_TOKENS } from 'src/common/constants/openrouter';
+import {
+  OPENROUTER_MAX_OUTPUT_TOKENS,
+  resolveOpenRouterModel,
+} from 'src/common/constants/openrouter';
+import { BULL_GENERATION_JOB_RETENTION } from 'src/common/constants/bull-job.constants';
 import { createChatCompletion } from 'src/common/helpers/openrouter-chat.helper';
+import {
+  ASSESSMENT_QUEUE,
+  ASSESSMENT_QUESTION_CONCURRENCY,
+} from './assessment.constants';
+import {
+  createMutex,
+  mapWithConcurrency,
+} from 'src/common/helpers/async-pool.helper';
 import { generationErrorPayload } from 'src/common/helpers/generation-error.helper';
 import {
   AssessmentGenerationJob,
@@ -109,7 +122,7 @@ export class AssessmentService {
   constructor(
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
-    @InjectQueue('assessment-generation')
+    @InjectQueue(ASSESSMENT_QUEUE)
     private readonly assessmentQueue: Queue,
     private readonly referenceVectorService: ReferenceVectorService,
   ) {
@@ -117,7 +130,9 @@ export class AssessmentService {
       apiKey: this.config.get<string>('OPENROUTER_API_KEY'),
       baseURL: this.config.get<string>('OPENROUTER_BASE_URL'),
     });
-    this.model = this.config.get<string>('OPENROUTER_MODEL')!;
+    this.model = resolveOpenRouterModel(
+      this.config.get<string>('OPENROUTER_MODEL'),
+    );
   }
 
   /**
@@ -253,12 +268,11 @@ export class AssessmentService {
     };
 
     const job = await this.assessmentQueue.add(
-      'assessment-generation',
+      ASSESSMENT_QUEUE,
       jobPayload,
       {
         attempts: 2,
-        removeOnComplete: false,
-        removeOnFail: false,
+        ...BULL_GENERATION_JOB_RETENTION,
       },
     );
 
@@ -358,16 +372,28 @@ export class AssessmentService {
       ...unit,
       targetDifficulty: allocatedDifficulties[index] || 'Medium',
     }));
-    const accumulatedQuestions: any[] = existingQuestions.map((question) => {
+    const assessmentTotalMarks = [
+      promptPayload.assessment?.totalMarks,
+      data.dto.assessment?.totalMarks,
+    ]
+      .map((value) => (value == null ? NaN : Number(value)))
+      .find((value) => Number.isFinite(value) && value > 0);
+    // Equal integer marks across the final paper so Σ points === totalMarks.
+    const allocatedMarks = allocateEqualIntegerMarks(
+      assessmentTotalMarks,
+      existingQuestions.length + unitsWithDifficulty.length,
+    );
+    const accumulatedQuestions: any[] = existingQuestions.map((question, index) => {
       const cloCodes = (question.questionClos || [])
         .map((link) => String(link.Clo?.code || '').trim())
         .filter(Boolean);
+      const points = allocatedMarks[index] ?? question.points ?? 1;
       return {
         id: question.id,
         text: question.text,
         type: question.type,
         explanation: question.explanation,
-        points: question.points,
+        points,
         topicId: question.topicId,
         cloCode: cloCodes[0] || null,
         cloCodes,
@@ -383,6 +409,19 @@ export class AssessmentService {
           })) ?? [],
       };
     });
+    // Keep existing rows aligned when appending into a rebalanced total.
+    if (append && existingQuestions.length > 0) {
+      await Promise.all(
+        existingQuestions.map((question, index) => {
+          const points = allocatedMarks[index];
+          if (points == null || points === question.points) return null;
+          return this.prisma.question.update({
+            where: { id: question.id },
+            data: { points },
+          });
+        }),
+      );
+    }
     const savedQuestionIds: { id: number }[] = existingQuestions.map((q) => ({
       id: q.id,
     }));
@@ -391,182 +430,252 @@ export class AssessmentService {
     );
     const totalUnits = unitsWithDifficulty.length || expectedQuestionCount || 1;
     const baselineCount = accumulatedQuestions.length;
+    const generatedSlots: Array<Record<string, unknown> | null> = Array(
+      unitsWithDifficulty.length,
+    ).fill(null);
+    const savedIdSlots: Array<{ id: number } | null> = Array(
+      unitsWithDifficulty.length,
+    ).fill(null);
+    const unitErrors: Array<{ index: number; error: unknown }> = [];
+    let finishedCount = 0;
+    const withLock = createMutex();
 
-    for (let index = 0; index < unitsWithDifficulty.length; index++) {
-      const unit = unitsWithDifficulty[index];
-      const questionNumber = index + 1;
-      const percent = Math.min(
-        92,
-        Math.round(8 + (questionNumber / totalUnits) * 84),
-      );
+    const partialQuestions = () => [
+      ...accumulatedQuestions.slice(0, baselineCount),
+      ...generatedSlots.filter(Boolean),
+    ];
 
-      await report({
-        stage: 'generating',
-        percent,
-        message: append
-          ? `Adding question ${questionNumber} of ${totalUnits}…`
-          : `Generating question ${questionNumber} of ${totalUnits}…`,
-        expectedQuestionCount: baselineCount + totalUnits,
-        savedQuestionCount: accumulatedQuestions.length,
-        partial: { questions: accumulatedQuestions },
-      });
+    await report({
+      stage: 'generating',
+      percent: 8,
+      message: append
+        ? `Adding ${totalUnits} question(s)…`
+        : `Generating ${totalUnits} question(s)…`,
+      expectedQuestionCount: baselineCount + totalUnits,
+      savedQuestionCount: baselineCount,
+      partial: { questions: partialQuestions() },
+    });
 
-      let nextQuestion: any = null;
-      let lastQuestionError: unknown = null;
+    await mapWithConcurrency(
+      unitsWithDifficulty,
+      ASSESSMENT_QUESTION_CONCURRENCY,
+      async (unit, index) => {
+        const questionNumber = index + 1;
+        let nextQuestion: any = null;
+        let lastQuestionError: unknown = null;
 
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const sourceMaterial = unit.topicGeneration.sourceMaterial as
-            | TopicSourceMaterial
-            | undefined;
-          const sourceChunks = sourceMaterial?.chunks ?? [];
-          const aiRawResponse = await this.callAiModelForSingleQuestion({
-            assessment: promptPayload.assessment,
-            topicGeneration: unit.topicGeneration,
-            questionType: unit.questionType,
-            questionIndex: questionNumber,
-            totalQuestions: totalUnits,
-            targetDifficulty: unit.targetDifficulty,
-            source: sourceMaterial
-              ? {
-                  type: sourceMaterial.type,
-                  label: sourceMaterial.label,
-                  excerpt:
-                    sourceChunks.length > 0
-                      ? sourceChunks[unit.topicUnitIndex % sourceChunks.length]
-                      : '',
-                }
-              : null,
-            existingQuestionTexts: [
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          let textsForPrompt: string[] = [];
+          await withLock(async () => {
+            textsForPrompt = [
               ...existingQuestionTexts,
-              ...accumulatedQuestions
-                .slice(baselineCount)
-                .map((q) => String(q?.text || '')),
-            ],
+              ...generatedSlots
+                .filter(Boolean)
+                .map((q) => String((q as { text?: unknown })?.text || '')),
+            ];
           });
 
-          const generatedData = this.parseAiResponse(aiRawResponse);
-          nextQuestion = this.extractGeneratedQuestion(generatedData);
+          try {
+            const sourceMaterial = unit.topicGeneration.sourceMaterial as
+              | TopicSourceMaterial
+              | undefined;
+            const sourceChunks = sourceMaterial?.chunks ?? [];
+            const aiRawResponse = await this.callAiModelForSingleQuestion({
+              assessment: promptPayload.assessment,
+              topicGeneration: unit.topicGeneration,
+              questionType: unit.questionType,
+              questionIndex: questionNumber,
+              totalQuestions: totalUnits,
+              targetDifficulty: unit.targetDifficulty,
+              targetPoints: allocatedMarks[baselineCount + index],
+              source: sourceMaterial
+                ? {
+                    type: sourceMaterial.type,
+                    label: sourceMaterial.label,
+                    excerpt:
+                      sourceChunks.length > 0
+                        ? sourceChunks[
+                            unit.topicUnitIndex % sourceChunks.length
+                          ]
+                        : '',
+                  }
+                : null,
+              existingQuestionTexts: textsForPrompt,
+            });
 
-          if (nextQuestion && typeof nextQuestion === 'object') {
-            break;
+            const generatedData = this.parseAiResponse(aiRawResponse);
+            nextQuestion = this.extractGeneratedQuestion(generatedData);
+
+            if (nextQuestion && typeof nextQuestion === 'object') {
+              break;
+            }
+
+            lastQuestionError = ErrorMessageKey.ASSESSMENT_AI_QUESTION_FAILED;
+          } catch (error) {
+            if (error instanceof ForbiddenException) throw error;
+            lastQuestionError = error;
+            nextQuestion = null;
           }
 
-          lastQuestionError = ErrorMessageKey.ASSESSMENT_AI_QUESTION_FAILED;
-        } catch (error) {
-          if (error instanceof ForbiddenException) throw error;
-          lastQuestionError = error;
-          nextQuestion = null;
+          if (attempt < 3) {
+            const percent = Math.min(
+              92,
+              Math.round(8 + ((finishedCount + 0.5) / totalUnits) * 84),
+            );
+            await report({
+              stage: 'generating',
+              percent,
+              message: `Retrying question ${questionNumber} (attempt ${attempt + 1}/3)…`,
+              expectedQuestionCount: baselineCount + totalUnits,
+              savedQuestionCount: baselineCount + finishedCount,
+              partial: { questions: partialQuestions() },
+            });
+          }
         }
 
-        if (attempt < 3) {
-          await report({
-            stage: 'generating',
-            percent,
-            message: `Retrying question ${questionNumber} (attempt ${attempt + 1}/3)…`,
-            expectedQuestionCount: baselineCount + totalUnits,
-            savedQuestionCount: accumulatedQuestions.length,
-            partial: { questions: accumulatedQuestions },
+        if (!nextQuestion || typeof nextQuestion !== 'object') {
+          await withLock(async () => {
+            unitErrors.push({
+              index,
+              error:
+                lastQuestionError instanceof InternalServerErrorException
+                  ? lastQuestionError
+                  : ErrorMessageKey.ASSESSMENT_AI_QUESTION_FAILED,
+            });
+            finishedCount += 1;
           });
+          return;
         }
-      }
 
-      if (!nextQuestion || typeof nextQuestion !== 'object') {
-        if (lastQuestionError instanceof InternalServerErrorException) {
-          throw lastQuestionError;
-        }
-        throw new InternalServerErrorException(
-          ErrorMessageKey.ASSESSMENT_AI_QUESTION_FAILED,
-        );
-      }
+        const targetDifficulty = unit.targetDifficulty || 'Medium';
+        const targetPoints =
+          allocatedMarks[baselineCount + index] ??
+          (Number.isFinite(Number(nextQuestion.points)) &&
+          Number(nextQuestion.points) > 0
+            ? Math.round(Number(nextQuestion.points))
+            : 1);
+        const normalizedQuestion = {
+          ...nextQuestion,
+          topicId: nextQuestion.topicId ?? unit.topicId,
+          type: nextQuestion.type || unit.questionType,
+          difficulty: targetDifficulty,
+          points: targetPoints,
+        };
 
-      const targetDifficulty = unit.targetDifficulty || 'Medium';
-      const normalizedQuestion = {
-        ...nextQuestion,
-        topicId: nextQuestion.topicId ?? unit.topicId,
-        type: nextQuestion.type || unit.questionType,
-        difficulty: targetDifficulty,
-      };
+        // Every question is tied to exactly ONE CLO. Topics are configured per CLO,
+        // so the unit normally carries a single CLO and the model's own "cloCode"
+        // must never override it. Only a legacy multi-CLO unit lets the model pick,
+        // and then only among that unit's CLOs.
+        const unitClos: Array<{ id: number | null; code: string }> = (() => {
+          const details = Array.isArray(unit.topicGeneration.closDetails)
+            ? (unit.topicGeneration.closDetails as any[])
+            : [];
+          const fromDetails = details
+            .map((clo: any) => ({
+              id: clo?.id != null ? Number(clo.id) : null,
+              code: String(clo?.code || '').trim(),
+            }))
+            .filter((clo) => clo.code);
+          if (fromDetails.length > 0) return fromDetails;
+          const codes = Array.isArray(unit.topicGeneration.cloCodes)
+            ? (unit.topicGeneration.cloCodes as any[])
+                .map((code) => String(code || '').trim())
+                .filter(Boolean)
+            : [];
+          return codes.map((code) => ({ id: null, code }));
+        })();
+        const requestedCode = String(normalizedQuestion.cloCode ?? '').trim();
+        const chosenClo =
+          unitClos.length === 1
+            ? unitClos[0]
+            : (unitClos.find(
+                (clo) =>
+                  clo.code.toLowerCase() === requestedCode.toLowerCase(),
+              ) ?? unitClos[0]);
+        const preferredCloCode = chosenClo?.code ?? '';
+        const cloCodes = preferredCloCode ? [preferredCloCode] : [];
+        const cloIdsForQuestion: number[] =
+          chosenClo?.id != null && Number.isFinite(chosenClo.id)
+            ? [chosenClo.id]
+            : (() => {
+                const ids =
+                  (unit.topicGeneration.cloIds as number[] | undefined) || [];
+                return ids.length > 0 ? [Number(ids[0])] : [];
+              })();
+        normalizedQuestion.cloCode =
+          preferredCloCode || normalizedQuestion.cloCode;
 
-      // Every question is tied to exactly ONE CLO. Topics are configured per CLO,
-      // so the unit normally carries a single CLO and the model's own "cloCode"
-      // must never override it. Only a legacy multi-CLO unit lets the model pick,
-      // and then only among that unit's CLOs.
-      const unitClos: Array<{ id: number | null; code: string }> = (() => {
-        const details = Array.isArray(unit.topicGeneration.closDetails)
-          ? (unit.topicGeneration.closDetails as any[])
-          : [];
-        const fromDetails = details
-          .map((clo: any) => ({
-            id: clo?.id != null ? Number(clo.id) : null,
-            code: String(clo?.code || '').trim(),
-          }))
-          .filter((clo) => clo.code);
-        if (fromDetails.length > 0) return fromDetails;
-        const codes = Array.isArray(unit.topicGeneration.cloCodes)
-          ? (unit.topicGeneration.cloCodes as any[])
-              .map((code) => String(code || '').trim())
-              .filter(Boolean)
-          : [];
-        return codes.map((code) => ({ id: null, code }));
-      })();
-      const requestedCode = String(normalizedQuestion.cloCode ?? '').trim();
-      const chosenClo =
-        unitClos.length === 1
-          ? unitClos[0]
-          : (unitClos.find(
-              (clo) => clo.code.toLowerCase() === requestedCode.toLowerCase(),
-            ) ?? unitClos[0]);
-      const preferredCloCode = chosenClo?.code ?? '';
-      const cloCodes = preferredCloCode ? [preferredCloCode] : [];
-      const cloIdsForQuestion: number[] =
-        chosenClo?.id != null && Number.isFinite(chosenClo.id)
-          ? [chosenClo.id]
-          : (() => {
-              const ids = (unit.topicGeneration.cloIds as number[] | undefined) || [];
-              return ids.length > 0 ? [Number(ids[0])] : [];
-            })();
-      normalizedQuestion.cloCode = preferredCloCode || normalizedQuestion.cloCode;
+        await withLock(async () => {
+          const saved = await this.saveGeneratedQuestion(
+            data.tenantId,
+            data.courseId,
+            data.assessmentId,
+            {
+              ...normalizedQuestion,
+              sortOrder: baselineCount + index + 1,
+            },
+            cloIdsForQuestion,
+            Boolean(promptPayload.assessment?.allowMultipleCorrect),
+          );
 
-      const saved = await this.saveGeneratedQuestion(
-        data.tenantId,
-        data.courseId,
-        data.assessmentId,
-        {
-          ...normalizedQuestion,
-          sortOrder: accumulatedQuestions.length + 1,
-        },
-        cloIdsForQuestion,
-        Boolean(promptPayload.assessment?.allowMultipleCorrect),
+          const row = {
+            ...normalizedQuestion,
+            id: saved.id,
+            cloCode: preferredCloCode || cloCodes[0] || null,
+            cloCodes,
+            clo: preferredCloCode || cloCodes[0] || null,
+            questionClos: saved.questionClos,
+            questionOptions: saved.questionOptions,
+            options:
+              saved.questionOptions?.map((opt) => ({
+                text: opt.text,
+                isCorrect: opt.isCorrect,
+                order: opt.order,
+              })) ??
+              normalizedQuestion.options ??
+              [],
+          };
+
+          generatedSlots[index] = row;
+          savedIdSlots[index] = { id: saved.id };
+          existingQuestionTexts.push(String(row.text || ''));
+          finishedCount += 1;
+
+          const percent = Math.min(
+            95,
+            Math.round(8 + (finishedCount / totalUnits) * 84),
+          );
+          await report({
+            stage: 'saving',
+            percent,
+            message: `Question ${questionNumber} of ${totalUnits} ready`,
+            expectedQuestionCount: baselineCount + totalUnits,
+            savedQuestionCount: baselineCount + finishedCount,
+            partial: { questions: partialQuestions() },
+          });
+        });
+      },
+    );
+
+    // Rebuild ordered lists for versions / final payload (slot order = unit order).
+    const orderedGenerated = generatedSlots.filter(Boolean) as Array<
+      Record<string, unknown>
+    >;
+    accumulatedQuestions.length = baselineCount;
+    accumulatedQuestions.push(...orderedGenerated);
+    const preexistingIds = existingQuestions.map((q) => ({ id: q.id }));
+    savedQuestionIds.length = 0;
+    savedQuestionIds.push(
+      ...preexistingIds,
+      ...(savedIdSlots.filter(Boolean) as Array<{ id: number }>),
+    );
+
+    if (unitErrors.length > 0 && orderedGenerated.length === 0) {
+      const first = unitErrors[0]?.error;
+      if (first instanceof InternalServerErrorException) throw first;
+      throw new InternalServerErrorException(
+        ErrorMessageKey.ASSESSMENT_AI_QUESTION_FAILED,
       );
-
-      savedQuestionIds.push({ id: saved.id });
-      accumulatedQuestions.push({
-        ...normalizedQuestion,
-        id: saved.id,
-        cloCode: preferredCloCode || cloCodes[0] || null,
-        cloCodes,
-        clo: preferredCloCode || cloCodes[0] || null,
-        questionClos: saved.questionClos,
-        questionOptions: saved.questionOptions,
-        options:
-          saved.questionOptions?.map((opt) => ({
-            text: opt.text,
-            isCorrect: opt.isCorrect,
-            order: opt.order,
-          })) ??
-          normalizedQuestion.options ??
-          [],
-      });
-
-      await report({
-        stage: 'saving',
-        percent: Math.min(95, percent + 1),
-        message: `Question ${questionNumber} of ${totalUnits} ready`,
-        expectedQuestionCount: baselineCount + totalUnits,
-        savedQuestionCount: accumulatedQuestions.length,
-        partial: { questions: accumulatedQuestions },
-      });
     }
 
     await report({
@@ -584,6 +693,12 @@ export class AssessmentService {
       savedQuestionIds,
       assessmentMeta.numberOfVersions,
     );
+
+    if (unitErrors.length > 0) {
+      throw new InternalServerErrorException(
+        ErrorMessageKey.ASSESSMENT_AI_QUESTION_FAILED,
+      );
+    }
 
     const result = await this.getAssessmentWithQuestions(data.assessmentId);
 
@@ -933,7 +1048,10 @@ export class AssessmentService {
         text: question.text,
         type: question.type,
         explanation: question.explanation,
-        points: question.points ?? 1,
+        points: (() => {
+          const value = Number(question.points);
+          return Number.isFinite(value) && value >= 0 ? Math.round(value) : 1;
+        })(),
         difficulty: normalizeQuestionDifficulty(question.difficulty),
         sortOrder: Number(question.sortOrder) || 0,
         correctAnswer:
@@ -1175,6 +1293,7 @@ export class AssessmentService {
     totalQuestions: number;
     existingQuestionTexts: string[];
     targetDifficulty: 'Easy' | 'Medium' | 'Hard';
+    targetPoints?: number;
     source: { type: string; label: string; excerpt: string } | null;
   }): Promise<string> {
     try {

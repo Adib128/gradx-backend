@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import OpenAI from 'openai';
+import { resolveOpenRouterModel } from '../common/constants/openrouter';
 import { createChatCompletion } from '../common/helpers/openrouter-chat.helper';
 
 export type StudentInfoRead = {
@@ -41,10 +42,11 @@ export class StudentInfoVisionService {
 
   constructor(private readonly config: ConfigService) {
     const apiKey = this.config.get<string>('OPENROUTER_API_KEY');
-    this.model =
+    const configured =
       this.config.get<string>('OPENROUTER_VISION_MODEL') ||
       this.config.get<string>('OPENROUTER_MODEL') ||
       null;
+    this.model = configured ? resolveOpenRouterModel(configured) : null;
     this.client = apiKey
       ? new OpenAI({
           apiKey,

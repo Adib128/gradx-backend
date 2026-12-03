@@ -8,6 +8,7 @@ import {
   streamChatCompletion,
   type OpenRouterBalance,
 } from 'src/common/helpers/openrouter-chat.helper';
+import { resolveOpenRouterModel } from 'src/common/constants/openrouter';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
 import type { PlanModelsMap } from 'src/generation-plans/generation-plan.roles';
 import type { PromptPair } from './prompts/studio.prompts';
@@ -102,8 +103,10 @@ export class SlideStudioLlm {
     this.models = Object.fromEntries(
       roles.map((role) => [
         role,
-        config.get<string>(`SLIDES_${role.toUpperCase()}_MODEL`)?.trim() ||
-          DEFAULT_MODELS[role],
+        resolveOpenRouterModel(
+          config.get<string>(`SLIDES_${role.toUpperCase()}_MODEL`)?.trim() ||
+            DEFAULT_MODELS[role],
+        ),
       ]),
     ) as Record<ModelRole, string>;
     this.reasoning = Object.fromEntries(
@@ -135,7 +138,9 @@ export class SlideStudioLlm {
   private resolveRole(role: ModelRole) {
     const plan = planModelsStorage.getStore();
     const override = plan?.[role] ?? plan?.default;
-    const model = override?.model || this.models[role];
+    const model = resolveOpenRouterModel(
+      override?.model || this.models[role],
+    );
     const reasoning =
       override?.reasoningTokens != null && Number.isFinite(override.reasoningTokens)
         ? Math.max(0, Math.round(override.reasoningTokens))
@@ -148,7 +153,9 @@ export class SlideStudioLlm {
       override?.fallbackModels?.length
         ? override.fallbackModels
         : FALLBACK_MODELS[role]
-    ).filter((candidate) => candidate !== model);
+    )
+      .map((candidate) => resolveOpenRouterModel(candidate))
+      .filter((candidate) => candidate !== model);
     return { model, reasoning, maxTokens, fallbacks };
   }
 

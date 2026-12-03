@@ -193,7 +193,7 @@ export class TopicContentController {
     @Param('topicId', ParseIntPipe) topicId: number,
     @Body() body: { type?: string; content?: unknown },
   ) {
-    const type = String(body?.type || 'LECTURE').toUpperCase();
+    const type = String(body?.type || 'SLIDES').toUpperCase();
     if (!['LECTURE', 'SLIDES', 'LAB', 'QUIZ', 'TUTORIAL'].includes(type)) {
       throw new BadRequestException(
         'type must be LECTURE, SLIDES, LAB, QUIZ, or TUTORIAL',
@@ -213,7 +213,7 @@ export class TopicContentController {
     @Param('topicId', ParseIntPipe) topicId: number,
     @Body() body: { type?: string },
   ) {
-    const type = String(body?.type || 'LECTURE').toUpperCase();
+    const type = String(body?.type || 'SLIDES').toUpperCase();
     if (!['LECTURE', 'SLIDES', 'LAB', 'QUIZ', 'TUTORIAL'].includes(type)) {
       throw new BadRequestException(
         'type must be LECTURE, SLIDES, LAB, QUIZ, or TUTORIAL',

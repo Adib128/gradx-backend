@@ -113,6 +113,7 @@ export const GENERATE_SINGLE_QUESTION_PROMPT = (payload: {
   totalQuestions: number;
   existingQuestionTexts: string[];
   targetDifficulty: 'Easy' | 'Medium' | 'Hard';
+  targetPoints?: number;
   source?: { type: string; label: string; excerpt: string } | null;
 }): string => {
   const {
@@ -123,6 +124,7 @@ export const GENERATE_SINGLE_QUESTION_PROMPT = (payload: {
     totalQuestions,
     existingQuestionTexts,
     targetDifficulty,
+    targetPoints,
     source,
   } = payload;
   const difficultyStrategy = getDifficultyRuleString(assessment.difficulty);
@@ -154,8 +156,15 @@ ASSESSMENT CONTEXT
 - **Assessment Type:** ${assessment.type}
 - **Language:** ${assessment.language}
 - **Difficulty Profile:** ${difficultyStrategy}
+- **Total Marks (assessment):** ${assessment.totalMarks ?? 'n/a'}
 - **THIS QUESTION'S REQUIRED DIFFICULTY:** ${targetDifficulty} (${difficultyGuide})
   Write this item at ${targetDifficulty} level only. Set JSON "difficulty" to "${targetDifficulty}" exactly. Do not choose another band.
+${
+  targetPoints != null && Number.isFinite(Number(targetPoints))
+    ? `- **THIS QUESTION'S REQUIRED POINTS:** ${Number(targetPoints)}
+  Set JSON "points" to ${Number(targetPoints)} exactly. Do not invent a different mark.`
+    : ''
+}
 
 ========================================================================
 TOPIC TARGET
@@ -192,6 +201,11 @@ ${
     : 'Multiple correct answers are NOT allowed. Every MCQ must have exactly one correct option. Set allowMultipleCorrect=false and mark only one option with isCorrect=true.'
 }
 10. Set "difficulty" exactly to "${targetDifficulty}".
+${
+  targetPoints != null && Number.isFinite(Number(targetPoints))
+    ? `11. Set "points" exactly to ${Number(targetPoints)}.`
+    : ''
+}
 
 ${outputContract}
 `.trim();

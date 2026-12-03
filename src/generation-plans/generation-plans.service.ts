@@ -7,6 +7,7 @@ import {
 import { Prisma } from 'generated/prisma/browser';
 import { PrismaService } from 'prisma/prisma.service';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
+import { resolveOpenRouterModel } from 'src/common/constants/openrouter';
 import { paginate } from 'src/common/helpers/paginate.helper';
 import type {
   CreateGenerationPlanDto,
@@ -139,8 +140,8 @@ export class GenerationPlansService {
           )
         : [];
       models[row.role as keyof PlanModelsMap] = {
-        model: row.model,
-        fallbackModels: fallbacks,
+        model: resolveOpenRouterModel(row.model),
+        fallbackModels: fallbacks.map((id) => resolveOpenRouterModel(id)),
         maxTokens: row.maxTokens,
         reasoningTokens: row.reasoningTokens,
       };

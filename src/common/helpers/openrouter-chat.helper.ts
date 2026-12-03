@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import type OpenAI from 'openai';
 import type { ChatCompletion } from 'openai/resources/chat/completions';
-import { OPENROUTER_MAX_OUTPUT_TOKENS } from '../constants/openrouter';
+import {
+  OPENROUTER_MAX_OUTPUT_TOKENS,
+  withResolvedOpenRouterModels,
+} from '../constants/openrouter';
 
 /** Below this ceiling a completion is too short to carry a usable payload, so
  * retrying is pointless and the caller should see the credits error instead. */
@@ -201,15 +204,16 @@ export async function createChatCompletion(
   params: Omit<ChatParams, 'stream' | 'max_tokens'> & { max_tokens?: number },
   context?: ChatCompletionContext,
 ): Promise<ChatCompletion> {
-  const requested = params.max_tokens ?? OPENROUTER_MAX_OUTPUT_TOKENS;
+  const resolved = withResolvedOpenRouterModels(params);
+  const requested = resolved.max_tokens ?? OPENROUTER_MAX_OUTPUT_TOKENS;
   const startedAt = new Date();
   const started = startedAt.getTime();
   const model =
-    typeof (params as { model?: string }).model === 'string'
-      ? (params as { model?: string }).model
+    typeof (resolved as { model?: string }).model === 'string'
+      ? (resolved as { model?: string }).model
       : null;
   const requestPreview = previewText(
-    (params as { messages?: unknown }).messages,
+    (resolved as { messages?: unknown }).messages,
   );
   const stored = aiContextStorage.getStore();
   const merged: ChatCompletionContext = {
@@ -241,7 +245,7 @@ export async function createChatCompletion(
     let result: ChatCompletion;
     try {
       result = (await client.chat.completions.create({
-        ...params,
+        ...resolved,
         max_tokens: requested,
         stream: false,
       } as ChatParams)) as ChatCompletion;
@@ -257,7 +261,7 @@ export async function createChatCompletion(
       }
 
       result = (await client.chat.completions.create({
-        ...withTokenBudget(params, retryTokens, requested),
+        ...withTokenBudget(resolved, retryTokens, requested),
         stream: false,
       } as ChatParams)) as ChatCompletion;
     }
@@ -306,12 +310,13 @@ export async function streamChatCompletion(
   },
   options: ChatStreamOptions = {},
 ): Promise<ChatStreamResult> {
-  const requested = params.max_tokens ?? OPENROUTER_MAX_OUTPUT_TOKENS;
+  const resolved = withResolvedOpenRouterModels(params);
+  const requested = resolved.max_tokens ?? OPENROUTER_MAX_OUTPUT_TOKENS;
   const startedAt = new Date();
   const started = startedAt.getTime();
   const model =
-    typeof (params as { model?: string }).model === 'string'
-      ? (params as { model?: string }).model
+    typeof (resolved as { model?: string }).model === 'string'
+      ? (resolved as { model?: string }).model
       : null;
   const stored = aiContextStorage.getStore();
   const merged: ChatCompletionContext = {
@@ -333,7 +338,9 @@ export async function streamChatCompletion(
       purpose: merged.purpose || 'other',
       generationPlanCode: merged.generationPlanCode || null,
       model,
-      requestPreview: previewText((params as { messages?: unknown }).messages),
+      requestPreview: previewText(
+        (resolved as { messages?: unknown }).messages,
+      ),
       startedAt,
       durationMs: Date.now() - started,
       ...partial,
@@ -343,7 +350,7 @@ export async function streamChatCompletion(
   const open = (maxTokens: number) =>
     client.chat.completions.create(
       {
-        ...withTokenBudget(params, maxTokens, requested),
+        ...withTokenBudget(resolved, maxTokens, requested),
         stream: true,
         stream_options: { include_usage: true },
       } as ChatParams & { stream: true },

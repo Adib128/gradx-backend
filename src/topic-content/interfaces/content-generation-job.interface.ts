@@ -1,8 +1,8 @@
 import { CLOSchemaDto } from 'src/course/dto/create-clo.dto';
 import { ReferenceSchemaDto } from 'src/course/dto/create-reference.dto';
 
+/** Types accepted by the topic-content generation queue (not uploads). */
 export type GeneratedContentType =
-  | 'LECTURE'
   | 'SLIDES'
   | 'QUIZ'
   | 'LAB'

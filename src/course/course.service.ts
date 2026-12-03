@@ -15,7 +15,13 @@ import { paginate } from 'src/common/helpers/paginate.helper';
 import { Job, Queue } from 'bullmq';
 import { InjectQueue } from '@nestjs/bullmq';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
+import { BULL_GENERATION_JOB_RETENTION } from 'src/common/constants/bull-job.constants';
 import { generationErrorPayload } from 'src/common/helpers/generation-error.helper';
+import { COURSE_EXTRACTION_QUEUE } from './course.constants';
+import {
+  deleteCourseExtractionUpload,
+  storeCourseExtractionUpload,
+} from './utils/course-extraction-storage.util';
 import { GenerationStatus } from 'generated/prisma/enums';
 import { Prisma } from 'generated/prisma/client';
 import {
@@ -26,7 +32,11 @@ import { requireTenantId } from 'src/common/helpers/require-tenant.helper';
 import { CourseAIService } from './course-ai.service';
 import type { Response } from 'express';
 import { runWithAiContext } from 'src/common/helpers/openrouter-chat.helper';
-import { normalizeReferencesForStorage } from './utils/normalize-course-confirm.util';
+import {
+  mergeReferencesPreservingBodies,
+  normalizeReferencesForStorage,
+  slimReferencesForClient,
+} from './utils/normalize-course-confirm.util';
 import { ReferenceVectorService } from 'src/reference-vector/reference-vector.service';
 import {
   extractReferenceDocumentText,
@@ -149,7 +159,8 @@ export class CourseService {
 
   constructor(
     private readonly prisma: PrismaService,
-    @InjectQueue('course-extraction') private readonly extractionQueue: Queue,
+    @InjectQueue(COURSE_EXTRACTION_QUEUE)
+    private readonly extractionQueue: Queue,
     private readonly courseAIService: CourseAIService,
     private readonly referenceVectorService: ReferenceVectorService,
   ) {}
@@ -463,13 +474,19 @@ export class CourseService {
       throw new BadRequestException(ErrorMessageKey.COURSE_EXTRACT_FILE_REQUIRED);
     }
 
-    const base64 = file.buffer.toString('base64');
+    // Job payload carries a disk path only — never base64 the PDF into Redis.
+    const stored = await storeCourseExtractionUpload({
+      tenantId: meta?.tenantId,
+      originalName: file.originalname || 'course-spec.pdf',
+      mimeType: file.mimetype,
+      buffer: file.buffer,
+    });
 
     try {
       const job = await this.extractionQueue.add(
         'extract',
         {
-          base64,
+          filePath: stored.relativePath,
           mimeType: file.mimetype,
           filename: file.originalname,
           userId: meta?.userId,
@@ -481,13 +498,13 @@ export class CourseService {
             type: 'exponential',
             delay: 2000,
           },
-          removeOnComplete: false,
-          removeOnFail: false,
+          ...BULL_GENERATION_JOB_RETENTION,
         },
       );
 
       return { jobId: job.id, status: 'processing' };
     } catch {
+      await deleteCourseExtractionUpload(stored.relativePath);
       throw new BadRequestException(ErrorMessageKey.GENERATION_QUEUE_UNAVAILABLE);
     }
   }
@@ -618,6 +635,9 @@ export class CourseService {
           ?.response?.message ||
         (error as { message?: string })?.message ||
         ErrorMessageKey.COURSE_EXTRACT_FAILED;
+      this.logger.error(
+        `Course specification extraction failed: ${String(messageKey)}`,
+      );
 
       emit('error', {
         percent: 100,
@@ -1264,7 +1284,29 @@ export class CourseService {
     if (!course) {
       throw new ConflictException(ErrorMessageKey.COURSE_NOT_FOUND);
     }
-    return course;
+
+    // Topics / overview never need multi‑MB chapter bodies; strip them here.
+    // Full text is available from getReferences().
+    return {
+      ...course,
+      references: slimReferencesForClient(course.references),
+    };
+  }
+
+  /** Full Course.references JSON including chapter bodies (for References tab). */
+  async getReferences(tenantId: number, id: number) {
+    const tid = requireTenantId(tenantId);
+    const course = await this.prisma.course.findFirst({
+      where: { id, tenantId: tid, deletedAt: null },
+      select: { id: true, references: true },
+    });
+    if (!course) {
+      throw new ConflictException(ErrorMessageKey.COURSE_NOT_FOUND);
+    }
+    return {
+      courseId: course.id,
+      references: Array.isArray(course.references) ? course.references : [],
+    };
   }
 
   async update(tenantId: number, id: number, updateCourseDto: UpdateCourseDto) {
@@ -1337,7 +1379,11 @@ export class CourseService {
         ...(requiredFacilitiesAndEquipment !== undefined && {
           requiredFacilitiesAndEquipment: requiredFacilitiesAndEquipment as unknown as Prisma.InputJsonValue,
         }),
-        ...(references !== undefined && { references: references as unknown as Prisma.InputJsonValue }),
+        ...(references !== undefined && {
+          references: normalizeReferencesForStorage(
+            mergeReferencesPreservingBodies(references, existing.references),
+          ) as Prisma.InputJsonValue,
+        }),
         ...pickCourseSpecFields(updateCourseDto),
       },
     });
@@ -1480,7 +1526,7 @@ export class CourseService {
         }),
         ...(body.references !== undefined && {
           references: normalizeReferencesForStorage(
-            body.references,
+            mergeReferencesPreservingBodies(body.references, course.references),
           ) as Prisma.InputJsonValue,
         }),
         ...(body.assessmentPlan !== undefined && {
@@ -1613,7 +1659,10 @@ export class CourseService {
         }),
         ...(body.references !== undefined && {
           references: normalizeReferencesForStorage(
-            body.references,
+            mergeReferencesPreservingBodies(
+              body.references,
+              existing.references,
+            ),
           ) as Prisma.InputJsonValue,
         }),
         ...pickCourseSpecFields(body),
