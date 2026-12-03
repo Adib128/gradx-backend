@@ -266,11 +266,10 @@ export function lookupAssessmentPlanWeight(
 }
 
 /**
- * Explicit `percentage` wins, then assessment-plan type weight. Assessments
- * without either share the weight left over from 100% equally. When explicit
- * weights exceed 100% and every assessment of a type carries the same value,
- * that value is treated as the type's shared weight (two quizzes stored as
- * 10 → 5 each).
+ * Course-plan type weight is fixed (Quizzes 30%) and equal-split across every
+ * assessment of that type (15/15 → 10/10/10). Stored assessment.percentage is
+ * only a fallback when the plan has no weight for the type. Assessments with
+ * neither share whatever weight remains under 100% equally.
  */
 export function resolveAssessmentWeights(
   assessments: Array<{
@@ -282,53 +281,44 @@ export function resolveAssessmentWeights(
   assessmentPlan?: AssessmentPlanWeightItem[] | null,
 ) {
   const weights = new Map<number, number>();
-  const enriched = assessments.map((assessment) => {
-    if (hasPercentage(assessment.percentage)) {
-      return { ...assessment, percentage: Number(assessment.percentage) };
-    }
-    const fromPlan = lookupAssessmentPlanWeight(assessment, assessmentPlan);
-    return {
-      ...assessment,
-      percentage: fromPlan,
-    };
-  });
+  const byType = new Map<string, typeof assessments>();
+  for (const assessment of assessments) {
+    const key = normalizeTypeKey(assessment.type) || '_';
+    byType.set(key, [...(byType.get(key) ?? []), assessment]);
+  }
 
-  const withPercentage = enriched.filter((a) => hasPercentage(a.percentage));
-  const withoutPercentage = enriched.filter((a) => !hasPercentage(a.percentage));
+  const plannedIds = new Set<number>();
+  for (const group of byType.values()) {
+    if (group.length === 0) continue;
+    const typeWeight = lookupAssessmentPlanWeight(group[0], assessmentPlan);
+    if (typeWeight == null || !(typeWeight > 0)) continue;
+    const share = typeWeight / group.length;
+    for (const assessment of group) {
+      weights.set(assessment.id, share);
+      plannedIds.add(assessment.id);
+    }
+  }
+
+  const remaining = assessments.filter(
+    (assessment) => !plannedIds.has(assessment.id),
+  );
+  const withPercentage = remaining.filter((a) => hasPercentage(a.percentage));
+  const withoutPercentage = remaining.filter(
+    (a) => !hasPercentage(a.percentage),
+  );
 
   for (const assessment of withPercentage) {
     weights.set(assessment.id, Number(assessment.percentage));
   }
 
   if (withoutPercentage.length > 0) {
-    const assigned = withPercentage.reduce((sum, a) => sum + Number(a.percentage), 0);
-    const share =
-      withoutPercentage.length > 0
-        ? Math.max(0, 100 - assigned) / withoutPercentage.length
-        : 0;
+    const assigned = Array.from(weights.values()).reduce(
+      (sum, value) => sum + value,
+      0,
+    );
+    const share = Math.max(0, 100 - assigned) / withoutPercentage.length;
     for (const assessment of withoutPercentage) {
       weights.set(assessment.id, share);
-    }
-  }
-
-  const totalWeight = Array.from(weights.values()).reduce((sum, value) => sum + value, 0);
-  if (totalWeight > 100.01) {
-    const byType = new Map<string, typeof enriched>();
-    for (const assessment of enriched) {
-      const type = String(assessment.type || 'Assessment');
-      byType.set(type, [...(byType.get(type) ?? []), assessment]);
-    }
-    for (const group of byType.values()) {
-      if (group.length < 2) continue;
-      const explicit = group
-        .map((assessment) => weights.get(assessment.id) ?? 0)
-        .filter((value) => value > 0);
-      if (explicit.length !== group.length) continue;
-      if (new Set(explicit).size === 1) {
-        for (const assessment of group) {
-          weights.set(assessment.id, explicit[0] / group.length);
-        }
-      }
     }
   }
 

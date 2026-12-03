@@ -23,7 +23,7 @@ EXPECTED OUTPUT JSON CONTRACT
       "text": "The exam question statement.",
       "explanation": "Step-by-step solution / verification.",
       "difficulty": "Easy or Medium or Hard",
-      "points": 5,
+      "points": 1,
       "options": [
         { "text": "Option text", "isCorrect": true, "order": 1 },
         { "text": "Distractor text", "isCorrect": false, "order": 2 }

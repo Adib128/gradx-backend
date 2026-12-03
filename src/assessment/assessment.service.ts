@@ -35,7 +35,14 @@ import {
   allocateQuestionDifficulties,
   normalizeQuestionDifficulty,
 } from './config/difficulty-distribution.config';
-import { allocateEqualIntegerMarks } from './utils/allocate-question-marks.util';
+import {
+  allocateEqualIntegerMarks,
+  resolvePositiveTotalMarks,
+} from './utils/allocate-question-marks.util';
+import {
+  assessmentsMatchType,
+  computeTypePercentageShares,
+} from './utils/redistribute-type-percentages.util';
 import { Prisma } from 'generated/prisma/client';
 import { requireTenantId } from 'src/common/helpers/require-tenant.helper';
 import { ErrorMessageKey } from 'src/common/constants/error-message';
@@ -150,12 +157,14 @@ export class AssessmentService {
 
     return await this.prisma.$transaction(async (tx) => {
       const code = await this.allocateAssessmentCode(tx);
-      return tx.assessment.create({
+      const created = await tx.assessment.create({
         data: {
           code,
           title: dto.title,
           type: dto.type,
-          percentage: dto.percentage ?? null,
+          // Type weight stays fixed on the course plan; individual shares
+          // are assigned below so N assessments sum to that type %.
+          percentage: null,
           duration: dto.duration,
           totalMarks: dto.totalMarks,
           passMark: dto.passMark,
@@ -185,7 +194,48 @@ export class AssessmentService {
           courseId,
         },
       });
+      await this.redistributePercentagesForType(tx, {
+        tenantId: tid,
+        courseId,
+        type: dto.type,
+      });
+      return tx.assessment.findUniqueOrThrow({ where: { id: created.id } });
     });
+  }
+
+  /**
+   * Keep course-plan type weight fixed (e.g. Quizzes 30%) and equal-split
+   * that weight across every assessment of the type (15/15 → 10/10/10).
+   */
+  private async redistributePercentagesForType(
+    client: Prisma.TransactionClient | PrismaService,
+    params: { tenantId: number; courseId: number; type: string },
+  ) {
+    const course = await client.course.findFirst({
+      where: { id: params.courseId, tenantId: params.tenantId },
+      select: { assessmentPlan: true },
+    });
+    const peers = await client.assessment.findMany({
+      where: { courseId: params.courseId, tenantId: params.tenantId },
+      select: { id: true, type: true },
+      orderBy: { id: 'asc' },
+    });
+    const matchingIds = peers
+      .filter((assessment) =>
+        assessmentsMatchType(assessment.type, params.type),
+      )
+      .map((assessment) => assessment.id);
+    const shares = computeTypePercentageShares({
+      type: params.type,
+      assessmentIds: matchingIds,
+      assessmentPlan: course?.assessmentPlan,
+    });
+    for (const share of shares) {
+      await client.assessment.update({
+        where: { id: share.id },
+        data: { percentage: share.percentage },
+      });
+    }
   }
 
   /** Preview the next ASM###### code without reserving it. */
@@ -372,13 +422,29 @@ export class AssessmentService {
       ...unit,
       targetDifficulty: allocatedDifficulties[index] || 'Medium',
     }));
-    const assessmentTotalMarks = [
+    const assessmentShell = await this.prisma.assessment.findFirst({
+      where: { id: data.assessmentId, tenantId: data.tenantId },
+      select: { totalMarks: true, headerConfig: true },
+    });
+    const headerTotalMarks =
+      assessmentShell?.headerConfig &&
+      typeof assessmentShell.headerConfig === 'object' &&
+      !Array.isArray(assessmentShell.headerConfig)
+        ? (assessmentShell.headerConfig as Record<string, unknown>).totalMarks
+        : undefined;
+    const assessmentTotalMarks = resolvePositiveTotalMarks(
+      assessmentShell?.totalMarks,
+      headerTotalMarks,
       promptPayload.assessment?.totalMarks,
       data.dto.assessment?.totalMarks,
-    ]
-      .map((value) => (value == null ? NaN : Number(value)))
-      .find((value) => Number.isFinite(value) && value > 0);
+      data.dto.assessment?.headerConfig &&
+        typeof data.dto.assessment.headerConfig === 'object'
+        ? (data.dto.assessment.headerConfig as Record<string, unknown>)
+            .totalMarks
+        : undefined,
+    );
     // Equal integer marks across the final paper so Σ points === totalMarks.
+    // Never trust the model’s "points" (prompt examples used to suggest 5).
     const allocatedMarks = allocateEqualIntegerMarks(
       assessmentTotalMarks,
       existingQuestions.length + unitsWithDifficulty.length,
@@ -548,12 +614,7 @@ export class AssessmentService {
         }
 
         const targetDifficulty = unit.targetDifficulty || 'Medium';
-        const targetPoints =
-          allocatedMarks[baselineCount + index] ??
-          (Number.isFinite(Number(nextQuestion.points)) &&
-          Number(nextQuestion.points) > 0
-            ? Math.round(Number(nextQuestion.points))
-            : 1);
+        const targetPoints = allocatedMarks[baselineCount + index] ?? 1;
         const normalizedQuestion = {
           ...nextQuestion,
           topicId: nextQuestion.topicId ?? unit.topicId,
@@ -675,6 +736,26 @@ export class AssessmentService {
       if (first instanceof InternalServerErrorException) throw first;
       throw new InternalServerErrorException(
         ErrorMessageKey.ASSESSMENT_AI_QUESTION_FAILED,
+      );
+    }
+
+    // Final pass: force Σ points === assessment.totalMarks even if the model
+    // returned a different mark or a partial path skipped the per-unit override.
+    const finalMarkShares = allocateEqualIntegerMarks(
+      assessmentTotalMarks,
+      accumulatedQuestions.length,
+    );
+    if (finalMarkShares.length > 0) {
+      await Promise.all(
+        accumulatedQuestions.map((question, index) => {
+          const points = finalMarkShares[index] ?? 1;
+          question.points = points;
+          if (question?.id == null) return null;
+          return this.prisma.question.update({
+            where: { id: Number(question.id) },
+            data: { points },
+          });
+        }),
       );
     }
 
@@ -1539,7 +1620,7 @@ export class AssessmentService {
   ) {
     const assessment = await this.prisma.assessment.findFirst({
       where: { id: assessmentId, tenantId },
-      select: { id: true, courseId: true },
+      select: { id: true, courseId: true, type: true },
     });
 
     if (!assessment) {
@@ -1553,10 +1634,16 @@ export class AssessmentService {
       numberOfVersions,
       headerConfig,
       paperStyles,
+      percentage: _ignoredPercentage,
       ...assessmentFields
     } = dto;
 
     const courseId = assessment.courseId;
+    const previousType = assessment.type;
+    const nextType =
+      typeof assessmentFields.type === 'string' && assessmentFields.type.trim()
+        ? assessmentFields.type
+        : previousType;
 
     return await this.prisma.$transaction(async (tx) => {
       await tx.assessment.update({
@@ -1645,6 +1732,19 @@ export class AssessmentService {
         );
       } else if (numberOfVersions) {
         await this.rebuildAssessmentVersions(tx, assessmentId);
+      }
+
+      await this.redistributePercentagesForType(tx, {
+        tenantId,
+        courseId,
+        type: nextType,
+      });
+      if (!assessmentsMatchType(previousType, nextType)) {
+        await this.redistributePercentagesForType(tx, {
+          tenantId,
+          courseId,
+          type: previousType,
+        });
       }
 
       return tx.assessment.findUnique({
@@ -3352,7 +3452,13 @@ export class AssessmentService {
           await tx.question.deleteMany({ where: { id: { in: questionIds } } });
         }
         await tx.assessmentTopic.deleteMany({ where: { assessmentId: id } });
-        return tx.assessment.delete({ where: { id } });
+        const deleted = await tx.assessment.delete({ where: { id } });
+        await this.redistributePercentagesForType(tx, {
+          tenantId: tid,
+          courseId: assessment.courseId,
+          type: assessment.type,
+        });
+        return deleted;
       },
       { maxWait: 15_000, timeout: 60_000 },
     );

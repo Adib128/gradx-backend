@@ -25,3 +25,15 @@ export function allocateEqualIntegerMarks(
 
   return Array.from({ length: n }, (_, index) => base + (index < remainder ? 1 : 0));
 }
+
+/** First positive numeric totalMarks from assessment / header / DTO fields. */
+export function resolvePositiveTotalMarks(
+  ...candidates: unknown[]
+): number | undefined {
+  for (const candidate of candidates) {
+    if (candidate == null || candidate === '') continue;
+    const value = Number(candidate);
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return undefined;
+}
