@@ -2390,27 +2390,11 @@ export class AssessmentService {
       return;
     }
 
-    // Ensure each question has a type so we can shuffle within MCQ / T-F bands.
-    const typedQuestions: { id: number; type: string }[] = await (async () => {
-      if (questions.every((q) => typeof q.type === 'string' && q.type)) {
-        return questions.map((q) => ({
-          id: q.id,
-          type: String(q.type).toUpperCase(),
-        }));
-      }
-      const rows = await tx.question.findMany({
-        where: { id: { in: questions.map((q) => q.id) } },
-        select: { id: true, type: true },
-      });
-      const byId = new Map(rows.map((row: any) => [row.id, row.type]));
-      return questions.map((q) => ({
-        id: q.id,
-        type: String(byId.get(q.id) || 'MCQ').toUpperCase(),
-      }));
-    })();
-
+    // Versions share the same questions; later versions only change order.
+    const questionIds = questions.map((q) => q.id);
     const safeNumberOfVersions = Math.max(1, numberOfVersions ?? 2);
     const versionNames = this.buildAssessmentVersionNames(safeNumberOfVersions);
+    const usedOrders: string[] = [];
 
     for (const versionName of versionNames) {
       const version = await tx.assessmentVersion.create({
@@ -2422,16 +2406,18 @@ export class AssessmentService {
         },
       });
 
+      const versionIndex = versionNames.indexOf(versionName);
       const orderedQuestions =
-        versionNames.indexOf(versionName) === 0
-          ? typedQuestions
-          : this.shuffleQuestionsByType(typedQuestions);
+        versionIndex === 0
+          ? questionIds
+          : this.shuffleQuestionIdsDistinctFrom(questionIds, usedOrders);
+      usedOrders.push(orderedQuestions.join('|'));
 
       if (orderedQuestions.length) {
         await tx.assessmentVersionQuestion.createMany({
-          data: orderedQuestions.map((question, index) => ({
+          data: orderedQuestions.map((questionId, index) => ({
             assessmentVersionId: version.id,
-            questionId: question.id,
+            questionId,
             order: index + 1,
           })),
         });
@@ -2498,20 +2484,20 @@ export class AssessmentService {
   }
 
   /**
-   * Keep MCQ and True/False as separate bands; shuffle order only inside each band.
-   * Final order: [shuffled MCQs…][shuffled True/False…].
+   * Same questions, different order only — never the same sequence as any
+   * already-used version when there is more than one question.
    */
-  private shuffleQuestionsByType<T extends { type?: string }>(questions: T[]): T[] {
-    const isTrueFalse = (type?: string) => {
-      const raw = String(type || '').toUpperCase();
-      return raw.includes('TRUE') || raw.includes('FALSE') || raw === 'TF';
-    };
-    const mcq = questions.filter((q) => !isTrueFalse(q.type));
-    const trueFalse = questions.filter((q) => isTrueFalse(q.type));
-    return [
-      ...this.shuffleQuestions(mcq),
-      ...this.shuffleQuestions(trueFalse),
-    ];
+  private shuffleQuestionIdsDistinctFrom(
+    questionIds: number[],
+    usedOrders: string[],
+  ): number[] {
+    if (questionIds.length <= 1) return [...questionIds];
+    for (let attempt = 0; attempt < 32; attempt += 1) {
+      const shuffled = this.shuffleQuestions(questionIds);
+      const key = shuffled.join('|');
+      if (!usedOrders.includes(key)) return shuffled;
+    }
+    return [...questionIds.slice(1), questionIds[0]];
   }
 
   /**

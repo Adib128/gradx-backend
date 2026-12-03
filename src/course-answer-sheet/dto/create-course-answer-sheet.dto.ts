@@ -22,6 +22,8 @@ const VersionAnswerSchema = z.object({
   cloCode: z.string().nullable().optional(),
   points: z.number().int().positive().default(1),
   questionId: z.number().int().positive().optional(),
+  /** Index into the sheet's `questions` array — preferred over raw questionId on create. */
+  questionIndex: z.number().int().min(0).optional(),
 });
 
 const VersionSchema = z.object({

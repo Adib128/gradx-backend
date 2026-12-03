@@ -207,44 +207,63 @@ export class CourseAnswerSheetService {
     const { questions, versions, clos, courseId: _ignored, ...config } = dto;
     const sheetClos = this.normalizeClos(clos, resolvedCourseId != null);
 
-    const sheet = await this.prisma.courseAnswerSheet.create({
-      data: {
-        ...config,
-        courseId: resolvedCourseId,
-        tenantId,
-        questions: {
-          create: questions.map((question, index) => ({
-            sortOrder: question.sortOrder ?? index,
-            name: question.name,
-            type: question.type,
-            labels: question.labels,
-          })),
+    const sheetId = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.courseAnswerSheet.create({
+        data: {
+          ...config,
+          courseId: resolvedCourseId,
+          tenantId,
+          questions: {
+            create: questions.map((question, index) => ({
+              sortOrder: question.sortOrder ?? index,
+              name: question.name,
+              type: question.type,
+              labels: question.labels,
+            })),
+          },
+          clos: {
+            create: sheetClos,
+          },
         },
-        versions: {
-          create: versions.map((version) => ({
+        include: { questions: { orderBy: { sortOrder: 'asc' } } },
+      });
+      const questionIds = created.questions.map((question) => question.id);
+      for (const version of versions) {
+        await tx.courseAnswerSheetVersion.create({
+          data: {
+            answerSheetId: created.id,
             versionNumber: version.versionNumber,
             versionName: version.versionName,
             answers: {
-              create: version.answers.map((answer, index) => ({
-                sortOrder: answer.sortOrder ?? index,
-                questionNumber: answer.questionNumber,
-                answers: answer.answers,
-                type: answer.type,
-                cloCode: answer.cloCode ?? null,
-                points: answer.points,
-              })),
+              create: version.answers.map((answer, index) => {
+                const fromIndex =
+                  typeof answer.questionIndex === 'number'
+                    ? answer.questionIndex
+                    : index;
+                const questionId =
+                  questionIds[
+                    Math.max(0, Math.min(questionIds.length - 1, fromIndex))
+                  ] ?? null;
+                return {
+                  sortOrder: answer.sortOrder ?? index,
+                  questionNumber: answer.questionNumber,
+                  answers: answer.answers,
+                  type: answer.type,
+                  cloCode: answer.cloCode ?? null,
+                  points: Math.max(1, Math.round(Number(answer.points) || 1)),
+                  questionId,
+                };
+              }),
             },
-          })),
-        },
-        clos: {
-          create: sheetClos,
-        },
-      },
-      include: includeFull,
+          },
+        });
+      }
+      return created.id;
     });
 
-    await this.writeSummaryPdf(sheet.id, tenantId, sheet);
-    return this.findOneById(sheet.id, tenantId);
+    const sheet = await this.findOneById(sheetId, tenantId);
+    await this.writeSummaryPdf(sheetId, tenantId, sheet);
+    return sheet;
   }
 
   async create(
@@ -342,6 +361,13 @@ export class CourseAnswerSheetService {
           });
         }
 
+        const storedQuestions = await tx.courseAnswerSheetQuestion.findMany({
+          where: { answerSheetId: id },
+          orderBy: { sortOrder: 'asc' },
+          select: { id: true },
+        });
+        const questionIds = storedQuestions.map((question) => question.id);
+
         for (const version of versions) {
           await tx.courseAnswerSheetVersion.create({
             data: {
@@ -349,14 +375,25 @@ export class CourseAnswerSheetService {
               versionNumber: version.versionNumber,
               versionName: version.versionName,
               answers: {
-                create: version.answers.map((answer, index) => ({
-                  sortOrder: answer.sortOrder ?? index,
-                  questionNumber: answer.questionNumber,
-                  answers: answer.answers,
-                  type: answer.type,
-                  cloCode: answer.cloCode ?? null,
-                  points: answer.points,
-                })),
+                create: version.answers.map((answer, index) => {
+                  const fromIndex =
+                    typeof answer.questionIndex === 'number'
+                      ? answer.questionIndex
+                      : index;
+                  const questionId =
+                    questionIds[
+                      Math.max(0, Math.min(questionIds.length - 1, fromIndex))
+                    ] ?? null;
+                  return {
+                    sortOrder: answer.sortOrder ?? index,
+                    questionNumber: answer.questionNumber,
+                    answers: answer.answers,
+                    type: answer.type,
+                    cloCode: answer.cloCode ?? null,
+                    points: Math.max(1, Math.round(Number(answer.points) || 1)),
+                    questionId,
+                  };
+                }),
               },
             },
           });
