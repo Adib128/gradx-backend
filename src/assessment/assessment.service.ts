@@ -2390,11 +2390,31 @@ export class AssessmentService {
       return;
     }
 
-    // Versions share the same questions; later versions only change order.
-    const questionIds = questions.map((q) => q.id);
+    // Ensure each question has a type so we can keep MCQ / T-F bands.
+    const typedQuestions: { id: number; type: string }[] = await (async () => {
+      if (questions.every((q) => typeof q.type === 'string' && q.type)) {
+        return questions.map((q) => ({
+          id: q.id,
+          type: String(q.type).toUpperCase(),
+        }));
+      }
+      const rows = await tx.question.findMany({
+        where: { id: { in: questions.map((q) => q.id) } },
+        select: { id: true, type: true },
+      });
+      const byId = new Map(rows.map((row: any) => [row.id, row.type]));
+      return questions.map((q) => ({
+        id: q.id,
+        type: String(byId.get(q.id) || 'MCQ').toUpperCase(),
+      }));
+    })();
+
     const safeNumberOfVersions = Math.max(1, numberOfVersions ?? 2);
     const versionNames = this.buildAssessmentVersionNames(safeNumberOfVersions);
     const usedOrders: string[] = [];
+    // Version A: [MCQ…][TRUE_FALSE…] in paper order. Later versions shuffle
+    // inside each band only — never mix types.
+    const organized = this.organizeQuestionsByType(typedQuestions);
 
     for (const versionName of versionNames) {
       const version = await tx.assessmentVersion.create({
@@ -2409,20 +2429,98 @@ export class AssessmentService {
       const versionIndex = versionNames.indexOf(versionName);
       const orderedQuestions =
         versionIndex === 0
-          ? questionIds
-          : this.shuffleQuestionIdsDistinctFrom(questionIds, usedOrders);
-      usedOrders.push(orderedQuestions.join('|'));
+          ? organized
+          : this.shuffleQuestionsByTypeDistinctFrom(organized, usedOrders);
+      usedOrders.push(orderedQuestions.map((q) => q.id).join('|'));
 
       if (orderedQuestions.length) {
         await tx.assessmentVersionQuestion.createMany({
-          data: orderedQuestions.map((questionId, index) => ({
+          data: orderedQuestions.map((question, index) => ({
             assessmentVersionId: version.id,
-            questionId,
+            questionId: question.id,
             order: index + 1,
           })),
         });
       }
     }
+  }
+
+  /**
+   * Persist a new assessment paper version (A→B→C…). Same questions; keeps
+   * [MCQ…][TRUE_FALSE…] organization and only shuffles inside each band.
+   * Updates `numberOfVersions` to match the stored version count (max 5).
+   */
+  async addVersion(tenantId: number, assessmentId: number) {
+    const tid = requireTenantId(tenantId);
+    const MAX_VERSIONS = 5;
+
+    const assessment = await this.prisma.assessment.findFirst({
+      where: { id: assessmentId, tenantId: tid },
+      include: {
+        questions: {
+          select: { id: true, type: true },
+          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+        },
+        assessmentVersions: {
+          include: {
+            versionQuestions: {
+              orderBy: { order: 'asc' },
+              select: { questionId: true },
+            },
+          },
+          orderBy: { id: 'asc' },
+        },
+      },
+    });
+
+    if (!assessment) {
+      throw new NotFoundException('Assessment not found');
+    }
+    if (assessment.questions.length === 0) {
+      throw new BadRequestException(ErrorMessageKey.ASSESSMENT_NO_QUESTIONS);
+    }
+    if (assessment.assessmentVersions.length >= MAX_VERSIONS) {
+      throw new BadRequestException(
+        ErrorMessageKey.ASSESSMENT_VERSIONS_MAX_REACHED,
+      );
+    }
+
+    const typedQuestions = assessment.questions.map((question) => ({
+      id: question.id,
+      type: String(question.type || 'MCQ').toUpperCase(),
+    }));
+    const organized = this.organizeQuestionsByType(typedQuestions);
+    const usedOrders = assessment.assessmentVersions.map((version) =>
+      version.versionQuestions.map((row) => row.questionId).join('|'),
+    );
+    const orderedQuestions =
+      assessment.assessmentVersions.length === 0
+        ? organized
+        : this.shuffleQuestionsByTypeDistinctFrom(organized, usedOrders);
+
+    const nextIndex = assessment.assessmentVersions.length;
+    const versionName = `Version ${this.getVersionLabel(nextIndex)}`;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.assessmentVersion.create({
+        data: {
+          versionName,
+          assessmentId,
+          versionQuestions: {
+            create: orderedQuestions.map((question, index) => ({
+              questionId: question.id,
+              order: index + 1,
+            })),
+          },
+        },
+      });
+      await tx.assessment.update({
+        where: { id: assessmentId },
+        data: { numberOfVersions: nextIndex + 1 },
+      });
+    });
+
+    return this.findOne(tid, assessmentId);
   }
 
   private async rebuildAssessmentVersions(tx: any, assessmentId: number) {
@@ -2483,21 +2581,46 @@ export class AssessmentService {
     return shuffled;
   }
 
+  private isTrueFalseType(type?: string) {
+    const raw = String(type || '').toUpperCase();
+    return raw.includes('TRUE') || raw.includes('FALSE') || raw === 'TF';
+  }
+
+  /** Paper layout: all MCQs, then all True/False. */
+  private organizeQuestionsByType<T extends { type?: string }>(questions: T[]): T[] {
+    const mcq = questions.filter((q) => !this.isTrueFalseType(q.type));
+    const trueFalse = questions.filter((q) => this.isTrueFalseType(q.type));
+    return [...mcq, ...trueFalse];
+  }
+
   /**
-   * Same questions, different order only — never the same sequence as any
-   * already-used version when there is more than one question.
+   * Keep [MCQ…][TRUE_FALSE…] bands; shuffle order only inside each band.
+   * Never returns an order already in `usedOrders` when another is possible.
    */
-  private shuffleQuestionIdsDistinctFrom(
-    questionIds: number[],
+  private shuffleQuestionsByTypeDistinctFrom<T extends { id: number; type?: string }>(
+    questions: T[],
     usedOrders: string[],
-  ): number[] {
-    if (questionIds.length <= 1) return [...questionIds];
+  ): T[] {
+    const mcq = questions.filter((q) => !this.isTrueFalseType(q.type));
+    const trueFalse = questions.filter((q) => this.isTrueFalseType(q.type));
+    const organizedKey = [...mcq, ...trueFalse].map((q) => q.id).join('|');
+    const blocked = new Set([organizedKey, ...usedOrders]);
+
     for (let attempt = 0; attempt < 32; attempt += 1) {
-      const shuffled = this.shuffleQuestions(questionIds);
-      const key = shuffled.join('|');
-      if (!usedOrders.includes(key)) return shuffled;
+      const next = [
+        ...(mcq.length < 2 ? mcq : this.shuffleQuestions(mcq)),
+        ...(trueFalse.length < 2 ? trueFalse : this.shuffleQuestions(trueFalse)),
+      ];
+      const key = next.map((q) => q.id).join('|');
+      if (!blocked.has(key)) return next;
     }
-    return [...questionIds.slice(1), questionIds[0]];
+    if (mcq.length >= 2) {
+      return [...mcq.slice(1), mcq[0], ...trueFalse];
+    }
+    if (trueFalse.length >= 2) {
+      return [...mcq, ...trueFalse.slice(1), trueFalse[0]];
+    }
+    return [...mcq, ...trueFalse];
   }
 
   /**

@@ -174,6 +174,18 @@ export class AssessmentController {
     res.send(download.buffer);
   }
 
+  /**
+   * Append one paper version: same questions, [MCQ…][TRUE_FALSE…] bands,
+   * shuffled only inside each band. Updates `numberOfVersions`.
+   */
+  @Post(':assessmentId/versions')
+  addVersion(
+    @GetUser('tenantId') tenantId: number,
+    @Param('assessmentId', ParseIntPipe) assessmentId: number,
+  ) {
+    return this.assessmentService.addVersion(tenantId, assessmentId);
+  }
+
   @Patch(':assessmentId')
   update(
     @GetUser('tenantId') tenantId: number,
